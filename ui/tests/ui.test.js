@@ -1,0 +1,282 @@
+// UI tests. IDs refer to docs/test-catalogue.md.
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { createApp } from "../src/app.js";
+
+const flush = () => new Promise((r) => setTimeout(r, 0));
+
+function baseState(over = {}) {
+  return {
+    version: "0.1.0",
+    has_client: true,
+    signed_in: true,
+    email: "me@gmail.com",
+    device: { id: "abc", name: "ubuntu-pc" },
+    settings: { recovery_path: "/home/u/.local/share/gd-sync/Recovery", retention_days: 30, interval_secs: 30, autostart: false },
+    pairs: [],
+    devices: [{ name: "ubuntu-pc", files: 0, last_sync_ms: null, this: true }],
+    ...over,
+  };
+}
+
+function fakeApi(state) {
+  return {
+    getState: vi.fn(async () => state()),
+    setClient: vi.fn(async () => {}),
+    login: vi.fn(async () => {}),
+    logout: vi.fn(async () => {}),
+    listDriveFolders: vi.fn(async () => []),
+    resolveDriveFolder: vi.fn(async () => null),
+    pickLocalFolder: vi.fn(async () => "/home/u/Work"),
+    pickRecoveryFolder: vi.fn(async () => "/home/u/Rec"),
+    addPair: vi.fn(async () => ({})),
+    togglePair: vi.fn(async () => {}),
+    removePair: vi.fn(async () => {}),
+    syncNow: vi.fn(async () => {}),
+    saveSettings: vi.fn(async () => {}),
+    setAutostart: vi.fn(async () => {}),
+    getActivity: vi.fn(async () => []),
+    openPath: vi.fn(async () => {}),
+    quit: vi.fn(async () => {}),
+    confirm: vi.fn(() => true),
+  };
+}
+
+let root;
+let app;
+beforeEach(() => {
+  document.body.innerHTML = "";
+  root = document.createElement("div");
+  document.body.append(root);
+});
+afterEach(() => app?.destroy());
+
+const $ = (sel) => root.querySelector(sel);
+const visible = (sel) => !!$(sel) && !$(sel).hidden;
+const click = async (sel) => {
+  $(sel).click();
+  await flush();
+  await flush();
+};
+const type = (sel, value) => {
+  const el = $(sel);
+  el.value = value;
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+};
+
+describe("UI-001 first run flow", () => {
+  it("shows setup, then sign-in, then the main app", async () => {
+    let s = baseState({ has_client: false, signed_in: false });
+    const api = fakeApi(() => s);
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect(visible("#setup")).toBe(true);
+    expect(visible("#app")).toBe(false);
+
+    type("#client-id", " 123-abc.apps.googleusercontent.com ");
+    type("#client-secret", "sec");
+    s = baseState({ signed_in: false });
+    await click("#save-client");
+    expect(api.setClient).toHaveBeenCalledWith("123-abc.apps.googleusercontent.com", "sec");
+    expect(visible("#setup")).toBe(false);
+    expect(visible("#signin")).toBe(true);
+
+    await click("#login");
+    expect(api.login).toHaveBeenCalled();
+    s = baseState();
+    await app.refresh();
+    expect(visible("#app")).toBe(true);
+    expect($("#account").textContent).toContain("me@gmail.com");
+  });
+
+  it("shows the error when credentials are rejected", async () => {
+    const api = fakeApi(() => baseState({ has_client: false, signed_in: false }));
+    api.setClient.mockRejectedValueOnce(new Error("Client ID should end with .apps.googleusercontent.com"));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("#save-client");
+    expect($("#setup-error").textContent).toContain("apps.googleusercontent.com");
+  });
+});
+
+const pair = (over = {}) => ({
+  id: "p1",
+  remote_name: "Client Projects",
+  remote_owner: "alice@gmail.com",
+  local_path: "/home/u/Clients",
+  enabled: true,
+  status: { state: "error", last_sync_ms: 1_796_472_000_000, last_error: "Safety stop: the local folder is empty", last: { files: 12, uploaded: 1, downloaded: 2, conflicts: 0, skipped: 0 } },
+  ...over,
+});
+
+describe("UI-002 folder list", () => {
+  it("shows name, owner, path, status and error", async () => {
+    const api = fakeApi(() => baseState({ pairs: [pair()] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    const card = $("[data-pair='p1']");
+    expect(card.textContent).toContain("Client Projects");
+    expect(card.textContent).toContain("shared by alice@gmail.com");
+    expect(card.textContent).toContain("/home/u/Clients");
+    expect(card.querySelector(".badge").textContent).toBe("Needs attention");
+    expect(card.textContent).toContain("Safety stop");
+    expect(card.textContent).toContain("12 files");
+  });
+
+  it("pause, open and stop-mirroring buttons call the API", async () => {
+    const api = fakeApi(() => baseState({ pairs: [pair()] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-pair='p1'] [data-action='toggle']");
+    expect(api.togglePair).toHaveBeenCalledWith("p1");
+    await click("[data-pair='p1'] [data-action='open']");
+    expect(api.openPath).toHaveBeenCalledWith("/home/u/Clients");
+    await click("[data-pair='p1'] [data-action='remove']");
+    expect(api.confirm).toHaveBeenCalled();
+    expect(api.removePair).toHaveBeenCalledWith("p1");
+  });
+});
+
+describe("UI-003 / UI-004 add-folder flow", () => {
+  it("greys out view-only folders and adds an editable one", async () => {
+    const api = fakeApi(() => baseState());
+    api.listDriveFolders.mockResolvedValue([
+      { id: "ro", name: "Read Only", owner: "bob@gmail.com", can_edit: false },
+      { id: "fid", name: "Work", owner: "me", can_edit: true },
+    ]);
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("#add-pair");
+    expect(visible("#add-dialog")).toBe(true);
+    expect(api.listDriveFolders).toHaveBeenCalledWith("root");
+
+    const items = root.querySelectorAll("#remote-list [data-folder]");
+    const ro = [...items].find((li) => li.dataset.folder === "ro");
+    expect(ro.getAttribute("aria-disabled")).toBe("true");
+    ro.click();
+    await flush();
+    expect($("#add-next").disabled).toBe(true); // UI-003
+
+    [...items].find((li) => li.dataset.folder === "fid").click();
+    await flush();
+    expect($("#add-next").disabled).toBe(false);
+    await click("#add-next");
+    await click("#pick-local");
+    expect($("#local-path").value).toBe("/home/u/Work");
+    await click("#add-next");
+    expect(api.addPair).toHaveBeenCalledWith("fid", "/home/u/Work"); // UI-004
+    expect(visible("#add-dialog")).toBe(false);
+  });
+
+  it("shared-with-me tab queries shared folders and errors are shown", async () => {
+    const api = fakeApi(() => baseState());
+    api.listDriveFolders.mockResolvedValue([{ id: "fid", name: "Work", owner: "me", can_edit: true }]);
+    api.addPair.mockRejectedValueOnce(new Error("This overlaps the folder already mirrored at /x"));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("#add-pair");
+    await click("[data-source='shared']");
+    expect(api.listDriveFolders).toHaveBeenLastCalledWith("shared");
+    root.querySelector("#remote-list [data-folder='fid']").click();
+    await flush();
+    await click("#add-next");
+    type("#local-path", "/x/y");
+    await click("#add-next");
+    expect($("#add-error").textContent).toContain("overlaps");
+    expect(visible("#add-dialog")).toBe(true);
+  });
+});
+
+describe("UI-005 settings", () => {
+  it("sends values and shows server-side errors", async () => {
+    const api = fakeApi(() => baseState());
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='settings']");
+    type("#s-device", "laptop");
+    type("#s-retention", "0");
+    type("#s-interval", "60");
+    await click("#save-settings");
+    expect(api.saveSettings).toHaveBeenCalledWith({
+      device_name: "laptop",
+      recovery_path: "/home/u/.local/share/gd-sync/Recovery",
+      retention_days: 0,
+      interval_secs: 60,
+    });
+    api.saveSettings.mockRejectedValueOnce(new Error("check interval must be 10 to 3600 seconds"));
+    type("#s-interval", "5");
+    await click("#save-settings");
+    expect($("#settings-msg").textContent).toContain("10 to 3600");
+  });
+
+  it("autostart toggle calls the API only when changed", async () => {
+    const api = fakeApi(() => baseState());
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='settings']");
+    $("#s-autostart").checked = true;
+    await click("#save-settings");
+    expect(api.setAutostart).toHaveBeenCalledWith(true);
+  });
+});
+
+describe("UI-006 / UI-007 activity and devices", () => {
+  it("renders activity rows and marks this computer", async () => {
+    const api = fakeApi(() =>
+      baseState({ devices: [{ name: "ubuntu-pc", files: 3, last_sync_ms: null, this: true }, { name: "windows-pc", files: 9, last_sync_ms: 1_796_472_000_000, this: false }] }),
+    );
+    api.getActivity.mockResolvedValue([
+      { time_ms: 1_796_472_000_000, pair: "Work", action: "download", path: "a/b.pdf", device: "windows-pc", detail: null },
+      { time_ms: 1_796_472_000_000, pair: "Work", action: "conflict", path: "n.md", device: "ubuntu-pc", detail: "kept the newer version" },
+    ]);
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='activity']");
+    const rows = root.querySelectorAll("#events tr");
+    expect(rows.length).toBe(2);
+    expect(rows[0].textContent).toContain("Downloaded");
+    expect(rows[0].textContent).toContain("windows-pc");
+    expect(rows[1].className).toContain("act-conflict");
+    await click("[data-tab='devices']");
+    expect($("#devices").textContent).toContain("ubuntu-pc (this computer)");
+    expect($("#devices").textContent).toContain("windows-pc");
+  });
+});
+
+describe("SEC-007 untrusted text is never HTML", () => {
+  it("renders hostile names as text", async () => {
+    const evil = '<img src=x onerror="window.__pwned=1">';
+    const api = fakeApi(() => baseState({ email: evil, pairs: [pair({ remote_name: evil, remote_owner: evil, local_path: evil, status: { state: "error", last_error: evil, last: {} } })], devices: [{ name: evil, files: 1, last_sync_ms: null, this: false }] }));
+    api.getActivity.mockResolvedValue([{ time_ms: 0, pair: evil, action: "error", path: evil, device: evil, detail: evil }]);
+    api.listDriveFolders.mockResolvedValue([{ id: "x", name: evil, owner: evil, can_edit: true }]);
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='activity']");
+    await click("[data-tab='devices']");
+    await click("[data-tab='folders']");
+    await click("#add-pair");
+    expect(root.querySelector("img")).toBeNull();
+    expect(window.__pwned).toBeUndefined();
+    expect(root.textContent).toContain("<img src=x");
+  });
+});
+
+describe("UI-008 accessibility basics", () => {
+  it("labels every input, names every button, and exposes tabs", async () => {
+    const api = fakeApi(() => baseState({ pairs: [pair()] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    for (const input of root.querySelectorAll("input")) {
+      const labelled = input.labels?.length > 0 || input.getAttribute("aria-label");
+      expect(labelled, `input #${input.id} needs a label`).toBeTruthy();
+    }
+    for (const b of root.querySelectorAll("button")) {
+      expect((b.textContent || b.getAttribute("aria-label") || "").trim().length, b.outerHTML).toBeGreaterThan(0);
+    }
+    const tabs = root.querySelectorAll("[role='tab']");
+    expect(tabs.length).toBe(4);
+    await click("[data-tab='devices']");
+    expect($("[data-tab='devices']").getAttribute("aria-selected")).toBe("true");
+    expect($("[data-tab='folders']").getAttribute("aria-selected")).toBe("false");
+    expect($("[role='dialog']").getAttribute("aria-modal")).toBe("true");
+  });
+});

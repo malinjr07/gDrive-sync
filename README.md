@@ -1,0 +1,67 @@
+# GD Sync
+
+Open-source, two-way Google Drive folder mirroring for **Ubuntu (and other Linux distros) and Windows**,
+running quietly in the system tray. macOS, Android and iOS come later.
+
+Built with **Tauri 2**: the sync engine and Google client are Rust, the settings window is plain
+JavaScript.
+
+## What it does
+
+- **Mirror any Drive folder to any local folder.** Pick a folder in My Drive, or one shared with you
+  with edit access, and a folder on this computer. Changes flow both ways.
+- **One folder on every computer.** Sign in with the same Google account on each computer and mirror
+  the same Drive folder. Unlike Google's own app, there is no per-computer "Computers" container.
+- **Knows which device changed what.** Every upload stores the device name, device ID and sync time on
+  the Drive file. The Devices and Activity tabs show it.
+- **Newest wins, nothing is lost.** When two computers change the same file, the newest version wins.
+  The other version goes to the recovery folder as
+  `Recovery/<PCNAME>-<YYYY-MM-DD>/<folder>/<path>/<name> (synced <YYYY-MM-DD HH-MM-SS>).<ext>`.
+  Files deleted on Drive are kept there too. You choose the recovery folder and how long files are kept.
+- **Safety stops.** If a mirrored folder suddenly looks empty (an unplugged disk, a wrong folder), sync
+  stops instead of deleting everything on the other side.
+- **Google Docs, Sheets and Slides** appear as small `.gdlink.html` files that open the document.
+
+Planned: recursive **ownership transfer** of a whole folder tree (phase 2), then Android and iOS.
+
+## Google setup (about ten minutes, once)
+
+GD Sync signs in with **your own** Google Cloud OAuth client, so your files travel only between your
+computer and Google.
+
+1. Open <https://console.cloud.google.com/>, create a project, and enable the **Google Drive API**.
+2. **OAuth consent screen**: choose *External*, fill in the app name and your email, add the scope
+   `.../auth/drive`, and add your Google account as a test user. Then **Publish app** so sign-ins do not
+   expire after 7 days (an unverified app shows a warning screen and allows up to 100 users, which is
+   fine for personal use).
+3. **Credentials → Create credentials → OAuth client ID → Desktop app.** Copy the client ID and secret.
+4. Start GD Sync, paste them, and sign in. Your browser opens Google's sign-in page.
+
+## Development
+
+See [TESTING.md](TESTING.md) for installing the tools, running every check, and building installers.
+
+```
+crates/gds-core    Sync engine, recovery folder, state, settings (no network code)
+crates/gds-drive   OAuth (loopback + PKCE), keychain token store, Drive v3 client
+src-tauri          Tauri app: tray, autostart, IPC commands, background runner
+ui                 Settings window (vanilla JS) and its tests
+ui-isolation       Tauri isolation-pattern hook (filters IPC calls)
+docs               Test catalogue, exclusions, manual checklist, threat model
+scripts            run-all-tests.sh / run-all-tests.ps1
+```
+
+## Security notes
+
+- Sign-in follows RFC 8252 and RFC 9700: system browser, loopback redirect on 127.0.0.1, PKCE S256,
+  `state` check.
+- The refresh token is stored in the OS keychain (Windows Credential Manager / Linux Secret Service),
+  with a private file as a fallback.
+- The webview has a strict CSP, frozen prototypes, the isolation pattern and only `core:default`
+  permissions. File dialogs, opening folders and autostart run in Rust.
+- No `unsafe` Rust. TLS is rustls with certificate checks always on.
+- Details: [docs/threat-model.md](docs/threat-model.md) and [docs/test-catalogue.md](docs/test-catalogue.md).
+
+## License
+
+Not chosen yet (MIT/Apache-2.0 or GPL-3.0).

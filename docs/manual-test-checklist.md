@@ -1,0 +1,42 @@
+# Manual Test Checklist
+
+Use a spare Google account and test folders. Tick each line and note the result in
+`test-reports/manual-results.md` (copy this file there).
+
+## Setup
+- [ ] Credentials screen accepts a Desktop OAuth client ID and secret.
+- [ ] Sign-in opens the system browser (not a window inside the app). After consent, the app shows your email.
+
+## Sync on two computers (Ubuntu + Windows)
+- [ ] Add the same Drive folder on both computers. Files appear on both.
+- [ ] Edit a file on Ubuntu → it appears on Windows within about one check interval.
+- [ ] Edit the same file on both while one is offline → after reconnecting, the newest wins; the other is in `Recovery/<PCNAME>-<date>/`, with the sync time in its name.
+- [ ] Devices tab on each computer lists both computers.
+- [ ] Activity tab shows "Downloaded … from device: <other PC>".
+
+## Edge cases
+- [ ] NAME-009: create a path longer than 260 characters on Windows; it syncs.
+- [ ] NAME-010: create `é` as NFD on Linux (`printf 'é'`) and NFC on Windows; result reported, no silent duplicate loop.
+- [ ] Unplug the USB drive holding a mirrored folder → safety stop shown, nothing trashed on Drive.
+- [ ] NET-015: start with no network → status "waiting/error", nothing deleted; reconnect → sync resumes.
+- [ ] NET-016: sleep the laptop during a large upload; after wake, sync completes.
+- [ ] A shared folder where you only have view access is greyed out in the picker.
+- [ ] A Google Doc inside a mirrored folder appears as `<name>.gdlink.html` and opens the doc.
+
+## Background running
+- [ ] UI-010: closing the window hides it; tray icon stays; tray menu → Open, Sync now, Quit all work.
+- [ ] UI-011: "Start when I log in" → log out and in → app starts hidden in the tray.
+- [ ] SEC-024: launch the app a second time → the existing window comes forward; no second engine.
+
+## Accessibility and look
+- [ ] UI-009: check contrast in light and dark mode (any WCAG contrast checker).
+- [ ] Keyboard only: Tab through every control; Enter/Space activates buttons.
+
+## Performance
+- [ ] PERF-004: with 3 pairs idle for 10 minutes, memory under 150 MB, CPU near 0%.
+- [ ] PERF-005: sync a 1 GB file; memory stays flat.
+
+## Install
+- [ ] PKG-001 / PKG-002: install from the built packages.
+- [ ] PKG-003: install a newer build over an older one; pairs and sign-in kept.
+- [ ] PKG-004: uninstall; reinstall; settings still there.

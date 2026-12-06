@@ -1,0 +1,37 @@
+[package]
+name = "gd-sync"
+description = "GD Sync desktop app: two-way Google Drive folder mirroring that runs in the system tray."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+default-run = "gd-sync"
+
+[lib]
+name = "gd_sync_lib"
+
+[build-dependencies]
+tauri-build = { version = "2", features = ["isolation"] }
+
+[dependencies]
+gds-core.workspace = true
+gds-drive.workspace = true
+tauri = { version = "2", features = ["tray-icon", "isolation"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+gds-core = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

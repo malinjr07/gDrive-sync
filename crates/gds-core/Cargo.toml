@@ -1,0 +1,28 @@
+[package]
+name = "gds-core"
+description = "GD Sync engine: two-way folder sync logic, recovery folder, state and settings (no network code)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Exposes `gds_core::testing` (an in-memory fake Drive) to other crates' tests.
+test-util = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+md-5.workspace = true
+hex.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+gds-core = { path = ".", features = ["test-util"] }
+tempfile.workspace = true
+proptest.workspace = true
+tokio = { workspace = true }
+
+[lints]
+workspace = true

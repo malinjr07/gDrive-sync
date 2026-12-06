@@ -1,0 +1,244 @@
+# GD Sync — Test Catalogue
+
+Version 1 (2026-12-05). Covers the desktop phase: Ubuntu (and other Linux distros) and Windows.
+
+Every test has an ID. Automated tests carry the ID in their function name (for example
+`sync_001_...` in Rust or `UI-003 ...` in JavaScript), so a failing line in a report points straight back
+here. Things that cannot be automated are marked **Manual** and have a checklist in
+[`manual-test-checklist.md`](manual-test-checklist.md).
+
+## Sources this catalogue is built from
+
+| Source | What it contributes |
+|---|---|
+| OWASP Top 10:2025 | Risk categories A01–A10, including the new A03 Software Supply Chain Failures and A10 Mishandling of Exceptional Conditions |
+| OWASP TCASVS 5.0 (Thick Client ASVS) | Requirements for desktop apps: architecture, build hardening, data storage, code quality, cryptography, network |
+| OWASP ASVS 5.0 | Web-front-end, OAuth client, file handling and logging requirements that apply to the app's webview UI |
+| MITRE CWE Top 25 (2025) | Concrete weakness classes to test against (XSS, path traversal, missing authorization, etc.) |
+| RFC 8252 (OAuth for Native Apps) and RFC 9700 (OAuth Security BCP) | Sign-in flow rules: external browser, loopback redirect, PKCE S256, state checks |
+| RFC 7636 (PKCE) | Known-answer test vector for the code challenge |
+| Tauri 2 security guidance | CSP, capabilities (least privilege), IPC input validation, prototype freezing |
+| ISO/IEC 25010:2023 | Quality characteristics: functional suitability, performance efficiency, compatibility, interaction capability, reliability, security, maintainability, flexibility |
+| WCAG 2.2 AA | Accessibility of the settings window |
+
+Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `http` (real HTTP against a local mock server) · `ui` (JavaScript, jsdom) · `static` (linters, config checks, dependency audit) · `manual`.
+
+---
+
+## 1. Sync engine — functional correctness (ISO 25010: functional suitability)
+
+| ID | Test | Type | Where |
+|---|---|---|---|
+| SYNC-001 | First sync merges both sides: Drive-only files download, local-only files upload, nested folders created on both sides | integration | `crates/gds-core/tests/engine.rs` |
+| SYNC-002 | A second run right after a clean sync makes no changes (idempotent) | integration | engine.rs |
+| SYNC-003 | A local edit uploads as an update to the same Drive file (same file ID, no duplicate) | integration | engine.rs |
+| SYNC-004 | A Drive edit downloads and overwrites the local copy | integration | engine.rs |
+| SYNC-005 | Touching a file (new timestamp, same content) does not upload | integration | engine.rs |
+| SYNC-006 | Identical content on both sides with no saved state is adopted, not treated as a conflict | integration | engine.rs |
+| SYNC-007 | Conflict, local newer: local version wins and the Drive version goes to recovery | integration | engine.rs |
+| SYNC-008 | Conflict, Drive newer: Drive version wins and the local version goes to recovery | integration | engine.rs |
+| SYNC-009 | File deleted locally (unchanged on Drive) goes to Drive trash | integration | engine.rs |
+| SYNC-010 | File deleted on Drive (unchanged locally) is moved to recovery, not deleted | integration | engine.rs |
+| SYNC-011 | Deleted locally but edited on Drive: the edit wins and is downloaded again | integration | engine.rs |
+| SYNC-012 | Deleted on Drive but edited locally: the edit wins and is uploaded again as a new file | integration | engine.rs |
+| SYNC-013 | Folder deleted locally: its Drive folder is trashed after its files | integration | engine.rs |
+| SYNC-014 | Folder deleted on Drive: local folder removed once empty; kept and re-created on Drive if it holds new files | integration | engine.rs |
+| SYNC-015 | Empty (0-byte) files sync both ways | integration | engine.rs |
+| SYNC-016 | Files with Unicode names (Bangla, emoji, accents) sync both ways | integration | engine.rs |
+| SYNC-017 | Ignored files (`desktop.ini`, `Thumbs.db`, `.DS_Store`, `~$x.docx`, `.~lock.x#`, partial downloads) are never uploaded | integration | engine.rs |
+| SYNC-018 | Google Docs, Sheets and Slides become `.gdlink.html` shortcut files and are never uploaded back | integration | engine.rs |
+| SYNC-019 | Link files are removed when the Google Doc is removed | integration | engine.rs |
+| SYNC-020 | Drive shortcuts are skipped | integration | engine.rs |
+| SYNC-021 | Two Drive items with the same name: only the newest is synced, the other is reported | integration | engine.rs |
+| SYNC-022 | A file on one side and a folder of the same name on the other: skipped and reported, nothing deleted | integration | engine.rs |
+| SYNC-023 | A file still being written (changed within the settle time) is not uploaded until it settles | integration | engine.rs |
+| SYNC-024 | A local file created after the scan but before a download is not overwritten | integration | engine.rs |
+| SYNC-025 | Two devices mirroring the same Drive folder converge on the same content | integration | engine.rs |
+| SYNC-026 | Random sequences of edits, creates and deletes on two devices always converge, with no data lost (property-based) | integration | `tests/convergence_prop.rs` |
+| SYNC-027 | Sync of a deep tree (10 levels) and a wide folder (2,000 files) completes and is idempotent | integration | engine.rs |
+| SYNC-028 | Sync of a shared folder owned by someone else (edit access) uploads and downloads normally | integration | engine.rs |
+| SYNC-029 | `local_changed()` is false after a clean sync and true after any local add, edit or delete | integration | engine.rs |
+| SYNC-030 | Upload integrity: when Drive's returned MD5 differs from the local file, the state is not saved and the upload is retried next run | integration | engine.rs |
+| SYNC-031 | Download integrity: a download whose MD5 does not match is discarded and the old local file is kept | integration | engine.rs |
+
+## 2. Safety and recovery (ISO 25010: reliability — fault tolerance, recoverability)
+
+| ID | Test | Type | Where |
+|---|---|---|---|
+| SAFE-001 | Local folder emptied (e.g. unmounted disk) with ≥5 synced files: run stops with a safety error and trashes nothing on Drive | integration | engine.rs |
+| SAFE-002 | Drive folder emptied with ≥5 synced files: run stops and deletes nothing locally | integration | engine.rs |
+| SAFE-003 | Local root folder missing after earlier syncs: safety stop, folder is not silently re-created and refilled | integration | engine.rs |
+| SAFE-004 | Drive listing fails half-way (network error): run aborts before any delete or recovery move | integration | engine.rs |
+| SAFE-005 | Crash mid-run (Drive fails after N operations): the next run finishes the job with no duplicates and no lost files | integration | engine.rs |
+| SAFE-006 | State file is written atomically (temp file + rename); a leftover temp file never replaces good state | unit | `tests/state.rs` |
+| SAFE-007 | Corrupted or truncated state file returns an error, never a panic, and never starts a "first sync" that could re-upload or delete | unit | state.rs |
+| SAFE-008 | State saved from a newer app version with unknown fields still loads | unit | state.rs |
+| SAFE-009 | Drive folder lost edit access: run stops with a clear error | integration | engine.rs |
+| SAFE-010 | Drive folder trashed: run stops with a clear error, local files untouched | integration | engine.rs |
+| SAFE-011 | Disk full / write error during download: temp file removed, original kept, error reported for that file only | integration | engine.rs |
+| REC-001 | Recovery path layout is `<PCNAME>-<YYYY-MM-DD>/<pair>/<sub folders>/<name> (synced <YYYY-MM-DD HH-MM-SS>).<ext>` | unit | `tests/recovery.rs` |
+| REC-002 | PCNAME for a Drive version is the uploading device's name from file properties; for web edits it is `Drive web (<person>)` | integration | engine.rs |
+| REC-003 | The time in the file name is when that version was synced from its origin device | integration | engine.rs |
+| REC-004 | Recovery names never collide: a second file gets ` (2)` | unit | recovery.rs |
+| REC-005 | Dot-files (`.env`) and files without an extension get correct names | unit | recovery.rs |
+| REC-006 | Retention: folders older than N days are deleted; today's and the boundary day are kept; non-matching folders are never touched | unit | recovery.rs |
+| REC-007 | Retention 0 keeps everything | unit | recovery.rs |
+| REC-008 | Moving to recovery works across disks (rename fails → copy + delete) and keeps the file's timestamp | unit | recovery.rs |
+| REC-009 | The recovery folder is never scanned or uploaded, even when placed inside a mirrored folder | integration | engine.rs |
+
+## 3. Device tracking
+
+| ID | Test | Type | Where |
+|---|---|---|---|
+| DEV-001 | Every upload and created folder carries `gds_dev`, `gds_dn` and `gds_at` properties | integration | engine.rs |
+| DEV-002 | Downloads are logged with the device that made the Drive version | integration | engine.rs |
+| DEV-003 | The run result lists devices with file counts and last sync time, newest first | integration | engine.rs |
+| DEV-004 | Device names longer than Drive's property limit are truncated safely (UTF-8 boundary, no panic) | unit | engine.rs |
+| DEV-005 | A new install gets a random device ID; it is stable across restarts | unit | `tests/config.rs` |
+
+## 4. Folder pairs, settings and edit access
+
+| ID | Test | Type | Where |
+|---|---|---|---|
+| PAIR-001 | Adding a pair requires an absolute local path | unit | config.rs |
+| PAIR-002 | A pair's local folder may not equal, contain, or sit inside another pair's folder | unit | config.rs |
+| PAIR-003 | Overlap checks are case-insensitive on Windows and treat `a/b` and `a/bc` as separate | unit | config.rs |
+| PAIR-004 | The local folder may not overlap the recovery folder or the app's data folder | unit | config.rs |
+| PAIR-005 | The same Drive folder cannot be added twice on one device | unit | config.rs |
+| PAIR-006 | View-only Drive folders are rejected; edit-access folders (owned or shared) are accepted | integration | `src-tauri` command tests |
+| PAIR-007 | Removing a pair deletes its sync state but no files | integration | src-tauri |
+| PAIR-008 | Pasted Drive links (`/folders/<id>`, `?id=<id>`, bare ID) resolve; other text is rejected | unit | `crates/gds-drive/tests/links.rs` |
+| SET-001 | Device name: 1–60 characters after trimming | unit | config.rs |
+| SET-002 | Retention 0–3650 days; check interval 10–3600 seconds | unit | config.rs |
+| SET-003 | Defaults on first run: device name = host name, recovery inside the data folder, 30 days, 30 seconds | unit | config.rs |
+| SET-004 | Config saves atomically and a corrupted config returns an error, not a panic | unit | config.rs |
+
+## 5. File names and paths across platforms (ISO 25010: compatibility; CWE-22)
+
+| ID | Test | Type | Where |
+|---|---|---|---|
+| NAME-001 | Windows rejects `< > : " / \ | ? *`, control characters, trailing dot or space, and reserved names (`CON`, `nul.txt`, `COM1`…) | unit | `tests/names.rs` |
+| NAME-002 | Linux accepts everything except `/` and NUL | unit | names.rs |
+| NAME-003 | `.` and `..` are always rejected (path traversal, CWE-22) | unit | names.rs |
+| NAME-004 | Names longer than 255 bytes are rejected | unit | names.rs |
+| NAME-005 | Case-insensitive matching on Windows (`Report.txt` and `report.txt` are the same item); case-sensitive on Linux | unit | names.rs |
+| NAME-006 | Device and folder names used in recovery paths are sanitized: `../../x`, `C:\x`, `a/b` cannot escape the recovery root | unit | recovery.rs |
+| NAME-007 | Drive names that are invalid on this OS are skipped and reported, never written | integration | engine.rs |
+| NAME-008 | Symlinks inside a mirrored folder are not followed (Linux) | integration | engine.rs (`#[cfg(unix)]`) |
+| NAME-009 | Windows paths longer than 260 characters work | manual | checklist |
+| NAME-010 | Unicode normalization: a name typed as NFD on one system and NFC on another is reported, not duplicated silently | manual | checklist |
+
+## 6. Google Drive client (ISO 25010: reliability; OWASP A10)
+
+| ID | Test | Type | Where |
+|---|---|---|---|
+| NET-001 | Folder listings follow `nextPageToken` across pages | http | `crates/gds-drive/tests/client.rs` |
+| NET-002 | 429 and 5xx responses are retried with backoff, then succeed | http | client.rs |
+| NET-003 | 403 `rateLimitExceeded` / `userRateLimitExceeded` is retried; 403 `insufficientFilePermissions` is not | http | client.rs |
+| NET-004 | 401 makes the client refresh the token once and retry; a second 401 is returned as an error | http | client.rs |
+| NET-005 | Retries stop after the maximum attempts and return the last error | http | client.rs |
+| NET-006 | Resumable upload: start request has metadata (name, parents, modifiedTime, properties) and `X-Upload-Content-Length`; body is sent to the session URL | http | client.rs |
+| NET-007 | Zero-byte upload works | http | client.rs |
+| NET-008 | Update uses `PATCH` on the file's upload URL | http | client.rs |
+| NET-009 | Trash falls back to removing the item from the folder when Drive refuses the trash (file owned by someone else) | http | client.rs |
+| NET-010 | Changes feed sums changes across pages and returns the new start token | http | client.rs |
+| NET-011 | Download streams to disk and the written bytes match | http | client.rs |
+| NET-012 | Drive API error bodies are parsed into status, reason and message | http | client.rs |
+| NET-013 | Folder picker queries: `'<id>' in parents` for My Drive, `sharedWithMe = true` for shared folders, folders only, not trashed | http | client.rs |
+| NET-014 | Request timeouts are set; a stalled server makes the call fail instead of hanging forever | http | client.rs |
+| NET-015 | Offline start: no network → pairs show "waiting", nothing is deleted, sync resumes when online | manual | checklist |
+| NET-016 | Laptop sleep and resume during a sync | manual | checklist |
+
+## 7. Sign-in (RFC 8252, RFC 9700, RFC 7636; OWASP A07 is now "Authentication Failures")
+
+| ID | Test | Type | Where |
+|---|---|---|---|
+| AUTH-001 | PKCE verifier is 43–128 characters from the unreserved set, and different every time | unit | `crates/gds-drive/tests/oauth.rs` |
+| AUTH-002 | PKCE S256 challenge matches the RFC 7636 Appendix B test vector | unit | oauth.rs |
+| AUTH-003 | Authorization URL: `code_challenge_method=S256`, random `state`, loopback redirect on `127.0.0.1` (not `localhost`), scope is Drive only, `access_type=offline` | unit | oauth.rs |
+| AUTH-004 | Callback with a wrong or missing `state` is rejected (CSRF, RFC 9700 §4.7) | http | oauth.rs |
+| AUTH-005 | Callback with `error=access_denied` reports the error and stores no token | http | oauth.rs |
+| AUTH-006 | Callback listener binds 127.0.0.1 only, on a random port, answers only `/`, and accepts one valid callback | http | oauth.rs |
+| AUTH-007 | Code exchange sends `code_verifier`, client ID and redirect URI; refresh sends `grant_type=refresh_token` | http | oauth.rs |
+| AUTH-008 | `invalid_grant` on refresh returns "sign in again" and does not loop | http | oauth.rs |
+| AUTH-009 | A token response without a refresh token is rejected with a clear message | http | oauth.rs |
+| AUTH-010 | Sign-in uses the system browser, never an embedded webview (RFC 8252 §8.12) | static | `src-tauri/tests/security_config.rs` |
+| AUTH-011 | Logout revokes the refresh token at Google and deletes it locally | http | oauth.rs |
+| AUTH-012 | Access token is refreshed before expiry and cached between calls | http | oauth.rs |
+
+## 8. Security (OWASP Top 10:2025, TCASVS 5.0, CWE Top 25 2025, Tauri)
+
+| ID | Test | Maps to | Type | Where |
+|---|---|---|---|---|
+| SEC-001 | Refresh token is stored in the OS keychain (Windows Credential Manager, Linux Secret Service); file fallback is permission 0600 on Linux | TCASVS V3, CWE-312, CWE-522 | unit | `crates/gds-drive/tests/token_store.rs` |
+| SEC-002 | `Debug` output of tokens and OAuth config is redacted | CWE-532, A09 | unit | oauth.rs |
+| SEC-003 | Error messages and logs never contain the access token, refresh token, client secret or auth code | CWE-532, A09 | http | client.rs, oauth.rs |
+| SEC-004 | The bearer token is only sent over HTTPS to Google hosts; an upload session URL pointing anywhere else is refused | A01, CWE-918 (SSRF), CWE-200 | http | client.rs |
+| SEC-005 | Drive query strings escape `'` and `\` in IDs (query injection) | A05 Injection, CWE-74 | unit | client.rs |
+| SEC-006 | Drive file names are never trusted as paths: traversal names and separators are rejected before any file system call | CWE-22, CWE-23, A01 | integration | engine.rs |
+| SEC-007 | Drive file names, owners and error text are shown in the UI as text, never as HTML | CWE-79 (XSS), A05 | ui | `ui/tests/ui.test.js` |
+| SEC-008 | Generated `.gdlink.html` files escape the document name and link | CWE-79 | integration | engine.rs |
+| SEC-009 | The `open_path` command only opens mirrored folders or the recovery folder | A01 Broken Access Control, CWE-862 | integration | src-tauri |
+| SEC-010 | All IPC command inputs are validated in Rust (lengths, ranges, absolute paths), not only in the UI | TCASVS V4, ASVS V2, CWE-20 | integration | src-tauri |
+| SEC-011 | Tauri CSP is set and strict: `default-src 'self'`, no `unsafe-inline` or `unsafe-eval` for scripts, `object-src 'none'` | A02 Misconfiguration, ASVS V3 | static | security_config.rs |
+| SEC-012 | Capabilities are least-privilege: no `fs`, `shell` or `http` plugin, no wildcard permissions, only the main window | A02, TCASVS V1 | static | security_config.rs |
+| SEC-013 | `freezePrototype` is on and `withGlobalTauri` is off | A02, CWE-1321 | static | security_config.rs |
+| SEC-014 | No `unsafe` Rust in any crate (`unsafe_code = "forbid"`) | TCASVS V4, CWE-787/125/416 | static | workspace lints |
+| SEC-015 | No `unwrap()`/`expect()`/`panic!` in non-test code paths that handle outside input | A10, CWE-248 | static | clippy config |
+| SEC-016 | Dependency audit: no known-vulnerable Rust crates (RustSec) or npm packages (high or critical) | A03 Supply Chain, TCASVS V2 | static | `cargo audit`, `npm audit` |
+| SEC-017 | Dependency policy: only crates.io sources, allowed licenses, no duplicate major versions of security-critical crates | A03 | static | `cargo deny check` (`deny.toml`) |
+| SEC-018 | Lock files committed and used (`Cargo.lock`, `package-lock.json`); builds use `--locked` / `npm ci` | A03, A08 Integrity | static | CI + scripts |
+| SEC-019 | TLS: rustls with certificate verification on; no option to turn it off in release builds | A04 Cryptographic Failures, TCASVS V6 | static | security_config.rs |
+| SEC-020 | Files the app creates (config, state, token fallback, logs) are readable only by the user on Linux | CWE-276, CWE-732 | unit | config.rs, token_store.rs |
+| SEC-021 | TOCTOU: the local file is re-checked right before it is overwritten or moved | CWE-367 | integration | engine.rs (SYNC-024) |
+| SEC-022 | Large or hostile Drive responses (huge names, deep nesting, 100k entries) do not crash the app | A10, CWE-400, CWE-770 | integration | engine.rs |
+| SEC-023 | Secret scanning: no client secrets, tokens or keys committed to the repo | A08, CWE-798 | static | `gitleaks` in CI (optional) |
+| SEC-024 | Single instance: a second launch focuses the first, so two engines never sync the same folder at once | CWE-362 race | manual | checklist |
+| SEC-025 | Threat model document exists and is reviewed per release | TCASVS V1 | manual | `docs/threat-model.md` |
+
+## 9. User interface (ISO 25010: interaction capability; WCAG 2.2 AA)
+
+| ID | Test | Type | Where |
+|---|---|---|---|
+| UI-001 | First run shows the credentials setup; after saving it shows sign-in; after sign-in shows the main tabs | ui | `ui/tests/ui.test.js` |
+| UI-002 | Folder list shows name, owner, local path, status badge, last sync summary and error text | ui | ui.test.js |
+| UI-003 | View-only Drive folders are greyed out and cannot be picked | ui | ui.test.js |
+| UI-004 | Add-folder flow sends the chosen Drive folder ID and the picked local path | ui | ui.test.js |
+| UI-005 | Settings form sends all values; server-side errors are shown next to the form | ui | ui.test.js |
+| UI-006 | Activity table shows time, folder, action, file and device | ui | ui.test.js |
+| UI-007 | Devices tab marks this computer | ui | ui.test.js |
+| UI-008 | Every input has a label; every button has text; tabs work with the keyboard | ui | ui.test.js |
+| UI-009 | Colour contrast meets WCAG 2.2 AA in light and dark mode | manual | checklist |
+| UI-010 | Closing the window hides it to the tray; the tray menu can open the window, sync now and quit | manual | checklist |
+| UI-011 | "Start when I log in" adds and removes the autostart entry, and autostart launches hidden in the tray | manual | checklist |
+
+## 10. Performance and resources (ISO 25010: performance efficiency)
+
+| ID | Test | Type | Where |
+|---|---|---|---|
+| PERF-001 | Idle check with no changes does not list Drive (uses the changes feed) and does not re-hash files | integration | `src-tauri` runner tests |
+| PERF-002 | Unchanged files are not re-hashed on each run (size + mtime fast path) | integration | engine.rs |
+| PERF-003 | 2,000-file first sync finishes under 10 s against the fake Drive | integration | engine.rs (SYNC-027) |
+| PERF-004 | Idle memory under 150 MB and CPU near 0% with 3 pairs | manual | checklist |
+| PERF-005 | Downloads stream to disk; memory does not grow with file size (1 GB file) | manual | checklist |
+
+## 11. Code quality and maintainability (ISO 25010: maintainability)
+
+| ID | Check | Type | Command |
+|---|---|---|---|
+| QA-001 | Formatting | static | `cargo fmt --all --check` |
+| QA-002 | Clippy, all targets, warnings are errors (pedantic set enabled as warnings) | static | `cargo clippy --workspace --all-targets -- -D warnings` |
+| QA-003 | JavaScript lint | static | `npm run lint` |
+| QA-004 | Line coverage ≥ 80% for `gds-core` and `gds-drive` | static | `cargo llvm-cov` |
+| QA-005 | Public items documented (`missing_docs` warns) | static | workspace lints |
+| QA-006 | Builds on Ubuntu and Windows from a clean checkout with locked dependencies | static | CI matrix |
+| QA-007 | Release build of the app bundles (`.deb`, `.AppImage`, `.msi`/`.exe`) | manual | `npm run tauri build` |
+
+## 12. Install, upgrade, uninstall
+
+| ID | Test | Type |
+|---|---|---|
+| PKG-001 | Install from `.deb` on Ubuntu 24.04/26.04 and from `.AppImage` on another distro | manual |
+| PKG-002 | Install from `.msi`/NSIS `.exe` on Windows 10/11 (WebView2 present) | manual |
+| PKG-003 | Upgrading keeps settings, pairs, sign-in and sync state | manual |
+| PKG-004 | Uninstall removes the app; settings and recovery files are kept unless the user deletes them | manual |

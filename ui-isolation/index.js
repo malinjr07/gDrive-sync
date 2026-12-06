@@ -1,0 +1,17 @@
+// Tauri isolation pattern hook: every IPC message from the UI passes through here,
+// in a sandboxed iframe, before it reaches Rust. Unknown app commands are dropped.
+// (Plugin permissions are enforced separately by capabilities/default.json.)
+const ALLOWED = new Set([
+  "get_state", "set_client", "login", "logout", "list_drive_folders", "resolve_drive_folder",
+  "pick_folder", "add_pair", "toggle_pair", "remove_pair", "sync_now", "save_settings",
+  "set_autostart", "get_activity", "open_path", "quit",
+]);
+
+window.__TAURI_ISOLATION_HOOK__ = (payload) => {
+  const cmd = payload && payload.cmd;
+  if (typeof cmd !== "string" || cmd.startsWith("plugin:") || ALLOWED.has(cmd)) {
+    return payload;
+  }
+  console.warn("GD Sync blocked an unknown IPC command:", cmd);
+  return null;
+};

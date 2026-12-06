@@ -1,0 +1,393 @@
+//! The background loop: checks every enabled pair on a timer or on demand,
+//! keeps per-pair status and the activity log.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::future::Future;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gds_core::clock::{self, SystemClock};
+use gds_core::config::Config;
+use gds_core::engine::{Action, Event, SyncResult, Syncer};
+use gds_core::names::Os;
+use gds_core::recovery::clean_recovery;
+use gds_core::remote::{Remote, RemoteError};
+use gds_drive::client::{DriveClient, TokenProvider};
+use serde::{Deserialize, Serialize};
+
+/// Tells whether anything changed on Drive since the last check.
+pub trait ChangeFeed: Send + Sync {
+    /// Current position of the feed.
+    fn start_token(&self) -> impl Future<Output = Result<String, RemoteError>> + Send;
+    /// Number of changes since `token` and the new position.
+    fn changes_since(&self, token: &str)
+        -> impl Future<Output = Result<(usize, String), RemoteError>> + Send;
+}
+
+impl<T: TokenProvider + 'static> ChangeFeed for DriveClient<T> {
+    async fn start_token(&self) -> Result<String, RemoteError> {
+        self.changes_start_token().await
+    }
+    async fn changes_since(&self, token: &str) -> Result<(usize, String), RemoteError> {
+        DriveClient::changes_since(self, token).await
+    }
+}
+
+/// Shown in the UI for each pair.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairStatus {
+    /// `idle`, `syncing`, `error`, `paused` or `waiting`.
+    pub state: String,
+    /// When the last successful sync finished (Unix ms).
+    pub last_sync_ms: Option<i64>,
+    /// Why the last run stopped, or a summary of per-file errors.
+    pub last_error: Option<String>,
+    /// Counts from the last run.
+    pub last: SyncResult,
+}
+
+const MAX_EVENTS: usize = 500;
+const FULL_SYNC_EVERY: Duration = Duration::from_secs(600);
+
+/// In-memory activity ring plus an append-only JSON-lines file.
+pub struct EventLog {
+    events: Mutex<VecDeque<Event>>,
+    path: PathBuf,
+}
+
+impl EventLog {
+    fn open(path: PathBuf) -> Self {
+        let mut events = VecDeque::new();
+        if let Ok(text) = fs::read_to_string(&path) {
+            for line in text
+                .lines()
+                .rev()
+                .take(MAX_EVENTS)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                if let Ok(e) = serde_json::from_str::<Event>(line) {
+                    events.push_back(e);
+                }
+            }
+        }
+        Self {
+            events: Mutex::new(events),
+            path,
+        }
+    }
+
+    /// Records one event.
+    pub fn push(&self, e: Event) {
+        if let Ok(line) = serde_json::to_string(&e) {
+            if fs::metadata(&self.path).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
+                let mut old = self.path.clone().into_os_string();
+                old.push(".1");
+                let _ = fs::rename(&self.path, PathBuf::from(old));
+            }
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+        if let Ok(mut g) = self.events.lock() {
+            g.push_back(e);
+            while g.len() > MAX_EVENTS {
+                g.pop_front();
+            }
+        }
+    }
+
+    /// Newest first.
+    pub fn recent(&self, limit: usize) -> Vec<Event> {
+        self.events
+            .lock()
+            .map(|g| g.iter().rev().take(limit).cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+type Callback = Box<dyn Fn() + Send + Sync>;
+type Predicate = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// Runs sync cycles for all pairs.
+pub struct Runner<R> {
+    data_dir: PathBuf,
+    remote: R,
+    cfg: Arc<tokio::sync::Mutex<Config>>,
+    status: Mutex<HashMap<String, PairStatus>>,
+    log: Arc<EventLog>,
+    token: tokio::sync::Mutex<Option<String>>,
+    last_full: Mutex<HashMap<String, Instant>>,
+    last_clean: Mutex<Option<Instant>>,
+    busy: tokio::sync::Mutex<()>,
+    wake: tokio::sync::Notify,
+    force: AtomicBool,
+    signed_in: Predicate,
+    on_change: Callback,
+}
+
+/// The machine's name, for the default device name.
+#[must_use]
+pub fn host_name() -> String {
+    for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(v) = std::env::var(var) {
+            if !v.trim().is_empty() {
+                return v.trim().to_string();
+            }
+        }
+    }
+    fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "this-computer".into())
+}
+
+impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
+    /// Loads (or creates) the config in `data_dir`.
+    ///
+    /// # Panics
+    /// If the config file exists but is damaged (tests only; the app uses [`Runner::with_config`]).
+    #[must_use]
+    #[allow(clippy::expect_used)]
+    pub fn new(data_dir: PathBuf, remote: R) -> Self {
+        let cfg = Config::load_or_init(&data_dir, &host_name()).expect("config loads");
+        Self::with_config(data_dir, remote, Arc::new(tokio::sync::Mutex::new(cfg)))
+    }
+
+    /// Uses a config shared with the IPC commands.
+    #[must_use]
+    pub fn with_config(data_dir: PathBuf, remote: R, cfg: Arc<tokio::sync::Mutex<Config>>) -> Self {
+        let log = Arc::new(EventLog::open(data_dir.join("activity.log")));
+        Self {
+            data_dir,
+            remote,
+            cfg,
+            status: Mutex::new(HashMap::new()),
+            log,
+            token: tokio::sync::Mutex::new(None),
+            last_full: Mutex::new(HashMap::new()),
+            last_clean: Mutex::new(None),
+            busy: tokio::sync::Mutex::new(()),
+            wake: tokio::sync::Notify::new(),
+            force: AtomicBool::new(false),
+            signed_in: Box::new(|| true),
+            on_change: Box::new(|| {}),
+        }
+    }
+
+    /// Sets how to tell whether the user is signed in.
+    #[must_use]
+    pub fn signed_in(mut self, f: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.signed_in = Box::new(f);
+        self
+    }
+
+    /// Called whenever status or activity changes (the app tells the UI to refresh).
+    #[must_use]
+    pub fn on_change(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_change = Box::new(f);
+        self
+    }
+
+    /// The shared config.
+    #[must_use]
+    pub fn config(&self) -> Arc<tokio::sync::Mutex<Config>> {
+        Arc::clone(&self.cfg)
+    }
+
+    /// Status of every pair.
+    #[must_use]
+    pub fn status(&self) -> HashMap<String, PairStatus> {
+        self.status.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Recent activity, newest first.
+    #[must_use]
+    pub fn events(&self, limit: usize) -> Vec<Event> {
+        self.log.recent(limit)
+    }
+
+    /// Records an app-level event (sign-in, errors outside a sync run).
+    pub fn note(&self, e: Event) {
+        self.log.push(e);
+        (self.on_change)();
+    }
+
+    /// Asks for an immediate full sync of every pair.
+    pub fn sync_now(&self) {
+        self.force.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    fn set_status(&self, id: &str, f: impl FnOnce(&mut PairStatus)) {
+        if let Ok(mut g) = self.status.lock() {
+            let s = g.entry(id.to_string()).or_insert_with(|| PairStatus {
+                state: "idle".into(),
+                ..PairStatus::default()
+            });
+            f(s);
+        }
+        (self.on_change)();
+    }
+
+    /// Loops forever: one cycle, then wait for the interval or a wake-up.
+    pub async fn run_forever(self: Arc<Self>) {
+        self.force.store(true, Ordering::SeqCst);
+        loop {
+            let force = self.force.swap(false, Ordering::SeqCst);
+            self.cycle(force).await;
+            let secs = self.cfg.lock().await.interval_secs.max(10);
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(u64::from(secs))) => {}
+                () = self.wake.notified() => {}
+            }
+        }
+    }
+
+    /// One pass over all pairs. With `force`, every enabled pair is fully synced.
+    pub async fn cycle(&self, force: bool) {
+        let _busy = self.busy.lock().await;
+        let cfg = self.cfg.lock().await.clone();
+        if !(self.signed_in)() {
+            for p in &cfg.pairs {
+                self.set_status(&p.id, |s| {
+                    s.state = "waiting".into();
+                    s.last_error = Some("Sign in to Google to start syncing.".into());
+                });
+            }
+            return;
+        }
+        self.clean_recovery_hourly(&cfg);
+
+        let mut remote_dirty = force;
+        {
+            let mut tok = self.token.lock().await;
+            match tok.clone() {
+                None => {
+                    if let Ok(t) = self.remote.start_token().await {
+                        *tok = Some(t);
+                    }
+                    remote_dirty = true;
+                }
+                Some(t) => match self.remote.changes_since(&t).await {
+                    Ok((n, next)) => {
+                        *tok = Some(next);
+                        remote_dirty |= n > 0;
+                    }
+                    Err(_) => remote_dirty = true,
+                },
+            }
+        }
+
+        let sink = Arc::clone(&self.log);
+        let syncer = Syncer {
+            remote: self.remote.clone(),
+            device_id: cfg.device_id.clone(),
+            device_name: cfg.device_name.clone(),
+            recovery_root: cfg.recovery_path.clone(),
+            state_dir: self.data_dir.clone(),
+            settle: Duration::from_secs(3),
+            os: Os::current(),
+            clock: Arc::new(SystemClock),
+            log: Arc::new(move |e| sink.push(e)),
+        };
+
+        for p in &cfg.pairs {
+            if !p.enabled {
+                self.set_status(&p.id, |s| s.state = "paused".into());
+                continue;
+            }
+            let st = self.status().get(&p.id).cloned().unwrap_or_default();
+            let stale = self
+                .last_full
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&p.id).copied())
+                .is_none_or(|t| t.elapsed() > FULL_SYNC_EVERY);
+            let needed = remote_dirty
+                || st.state != "idle"
+                || st.last_sync_ms.is_none()
+                || stale
+                || syncer.local_changed(p);
+            if !needed {
+                continue;
+            }
+            self.set_status(&p.id, |s| s.state = "syncing".into());
+            let result = syncer.sync_pair(p).await;
+            if let Ok(mut g) = self.last_full.lock() {
+                g.insert(p.id.clone(), Instant::now());
+            }
+            match result {
+                Ok(res) => {
+                    let errors = res.errors;
+                    self.set_status(&p.id, |s| {
+                        s.last = res;
+                        s.last_sync_ms = Some(clock::to_ms(std::time::SystemTime::now()));
+                        if errors > 0 {
+                            s.state = "error".into();
+                            s.last_error = Some(format!(
+                                "{errors} file(s) could not be synced; see Activity. They will be retried."
+                            ));
+                        } else {
+                            s.state = "idle".into();
+                            s.last_error = None;
+                        }
+                    });
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if st.last_error.as_deref() != Some(msg.as_str()) {
+                        self.log.push(Event {
+                            time_ms: clock::to_ms(std::time::SystemTime::now()),
+                            pair: p.remote_name.clone(),
+                            action: Action::Error,
+                            path: String::new(),
+                            device: None,
+                            detail: Some(msg.clone()),
+                        });
+                    }
+                    self.set_status(&p.id, |s| {
+                        s.state = "error".into();
+                        s.last_error = Some(msg);
+                    });
+                }
+            }
+        }
+    }
+
+    fn clean_recovery_hourly(&self, cfg: &Config) {
+        let due = self
+            .last_clean
+            .lock()
+            .map(|g| g.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)))
+            .unwrap_or(false);
+        if !due {
+            return;
+        }
+        if let Ok(mut g) = self.last_clean.lock() {
+            *g = Some(Instant::now());
+        }
+        let today = chrono::Local::now().date_naive();
+        if let Ok(n) = clean_recovery(&cfg.recovery_path, cfg.retention_days, today) {
+            if n > 0 {
+                self.log.push(Event {
+                    time_ms: clock::to_ms(std::time::SystemTime::now()),
+                    pair: String::new(),
+                    action: Action::Cleanup,
+                    path: cfg.recovery_path.display().to_string(),
+                    device: None,
+                    detail: Some(format!(
+                        "removed {n} recovery folder(s) older than {} days",
+                        cfg.retention_days
+                    )),
+                });
+            }
+        }
+    }
+}

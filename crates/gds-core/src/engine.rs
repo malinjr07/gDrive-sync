@@ -1,0 +1,1245 @@
+//! The two-way sync engine.
+//!
+//! Each run compares three things for every path: the local item, the Drive
+//! item, and the saved state from the last successful sync. That shows which
+//! side changed. When both changed, the newest version wins and the other one
+//! is moved to the recovery folder. Nothing is deleted outright: a file deleted
+//! on Drive is moved to recovery locally, and a file deleted locally goes to
+//! the Drive trash.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fmt;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, Local, SecondsFormat, Utc};
+use md5::{Digest, Md5};
+use serde::{Deserialize, Serialize};
+
+use crate::clock::{self, Clock};
+use crate::config::PairConfig;
+use crate::names::{
+    base_name, is_ignored, join_rel, key_of, parent_rel, valid_name, Os, LINK_SUFFIX, PART_SUFFIX,
+};
+use crate::recovery::{move_file, recovery_dest};
+use crate::remote::{
+    Props, Remote, RemoteError, RemoteFile, MAX_PROPERTY_BYTES, PROP_DEVICE_ID, PROP_DEVICE_NAME,
+    PROP_SYNCED_AT,
+};
+use crate::state::{PairState, StateEntry, StateError};
+
+/// What happened, for the activity log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    /// A local file was sent to Drive.
+    Upload,
+    /// A Drive file was written locally.
+    Download,
+    /// Both sides changed.
+    Conflict,
+    /// A version was saved to the recovery folder.
+    Recover,
+    /// A Drive item was moved to the trash.
+    Trash,
+    /// A Drive folder was created.
+    Mkdir,
+    /// Something failed for one item.
+    Error,
+    /// An item was skipped.
+    Warn,
+    /// Old recovery folders were removed.
+    Cleanup,
+}
+
+/// One line of the activity log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    /// When it happened (Unix ms).
+    pub time_ms: i64,
+    /// Drive folder name of the pair.
+    pub pair: String,
+    /// What happened.
+    pub action: Action,
+    /// Relative path of the item.
+    pub path: String,
+    /// Device that made the version being applied.
+    #[serde(default)]
+    pub device: Option<String>,
+    /// Extra detail.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// Which device last synced how many files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSeen {
+    /// Device name.
+    pub name: String,
+    /// Files whose current Drive version came from it.
+    pub files: usize,
+    /// Its newest sync time (Unix ms).
+    pub last_sync_ms: Option<i64>,
+}
+
+/// Counts for one run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncResult {
+    /// Files uploaded.
+    pub uploaded: usize,
+    /// Files downloaded.
+    pub downloaded: usize,
+    /// Conflicts resolved.
+    pub conflicts: usize,
+    /// Versions saved to recovery.
+    pub recovered: usize,
+    /// Drive items trashed.
+    pub trashed_remote: usize,
+    /// Items that failed (retried next run).
+    pub errors: usize,
+    /// Items skipped (names, duplicates, type clashes).
+    pub skipped: usize,
+    /// Files in sync after the run.
+    pub files: usize,
+    /// Devices that last synced files here, newest first.
+    pub devices: Vec<DeviceSeen>,
+}
+
+/// Why a whole run stopped.
+#[derive(Debug)]
+pub enum SyncError {
+    /// One side suddenly looks empty or missing; nothing was changed.
+    SafetyStop(String),
+    /// The Drive folder is gone or trashed.
+    RemoteMissing,
+    /// The user no longer has edit access to the Drive folder.
+    NoEditAccess,
+    /// Drive failed before any change was made.
+    Remote(RemoteError),
+    /// Local file system error.
+    Io(io::Error),
+    /// Saved state could not be read or written.
+    State(StateError),
+}
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SafetyStop(m) => write!(f, "Safety stop: {m}"),
+            Self::RemoteMissing => write!(f, "The Drive folder was deleted or is no longer a folder."),
+            Self::NoEditAccess => write!(f, "You no longer have edit access to this Drive folder."),
+            Self::Remote(e) => write!(f, "{e}"),
+            Self::Io(e) => write!(f, "Local folder error: {e}"),
+            Self::State(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+impl From<RemoteError> for SyncError {
+    fn from(e: RemoteError) -> Self {
+        Self::Remote(e)
+    }
+}
+impl From<io::Error> for SyncError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl From<StateError> for SyncError {
+    fn from(e: StateError) -> Self {
+        Self::State(e)
+    }
+}
+
+/// Receives activity events.
+pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// Everything a run needs. Cheap to build for each cycle.
+pub struct Syncer<R> {
+    /// The Drive client (or a fake).
+    pub remote: R,
+    /// This install's random ID.
+    pub device_id: String,
+    /// This device's display name.
+    pub device_name: String,
+    /// Recovery folder root.
+    pub recovery_root: PathBuf,
+    /// App data folder (state files live in `<state_dir>/state`).
+    pub state_dir: PathBuf,
+    /// Skip local files modified more recently than this.
+    pub settle: Duration,
+    /// File-name rules to apply.
+    pub os: Os,
+    /// Time source.
+    pub clock: Arc<dyn Clock>,
+    /// Activity sink.
+    pub log: EventSink,
+}
+
+#[derive(Debug, Clone)]
+struct LocalEntry {
+    rel: String,
+    is_dir: bool,
+    size: u64,
+    mtime: SystemTime,
+    mod_ns: i64,
+    mod_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteEntry {
+    rel: String,
+    file: RemoteFile,
+    parent: String,
+}
+
+type Scan = (
+    BTreeMap<String, LocalEntry>,
+    BTreeMap<String, PathBuf>,
+    Vec<(String, String)>,
+);
+
+/// Walks the local folder without following symlinks.
+/// Returns entries by key, `.gdlink.html` files by key, and warnings.
+fn scan_local(root: &Path, recovery: &Path, os: Os) -> io::Result<Scan> {
+    let mut local = BTreeMap::new();
+    let mut links = BTreeMap::new();
+    let mut warns = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    let mut first = true;
+    while let Some((dir, rel)) = stack.pop() {
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if first => return Err(e),
+            Err(e) => {
+                warns.push((rel, format!("cannot read folder: {e}")));
+                continue;
+            }
+        };
+        first = false;
+        for ent in rd {
+            let Ok(ent) = ent else { continue };
+            let Ok(name) = ent.file_name().into_string() else {
+                warns.push((
+                    rel.clone(),
+                    "a file name here is not valid Unicode; skipped".into(),
+                ));
+                continue;
+            };
+            let path = ent.path();
+            let child = join_rel(&rel, &name);
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_symlink() {
+                continue; // never followed (NAME-008)
+            }
+            if ft.is_dir() && path == recovery {
+                continue; // REC-009
+            }
+            if ft.is_file() && name.to_lowercase().ends_with(LINK_SUFFIX) {
+                links.insert(key_of(&child, os), path);
+                continue;
+            }
+            if is_ignored(&name) || !(ft.is_dir() || ft.is_file()) {
+                continue;
+            }
+            let Ok(md) = ent.metadata() else { continue };
+            let mtime = md.modified().unwrap_or(UNIX_EPOCH);
+            local.insert(
+                key_of(&child, os),
+                LocalEntry {
+                    rel: child.clone(),
+                    is_dir: ft.is_dir(),
+                    size: if ft.is_dir() { 0 } else { md.len() },
+                    mtime,
+                    mod_ns: clock::to_ns(mtime),
+                    mod_ms: clock::to_ms(mtime),
+                },
+            );
+            if ft.is_dir() {
+                stack.push((path, child));
+            }
+        }
+    }
+    Ok((local, links, warns))
+}
+
+fn file_md5(p: &Path) -> io::Result<String> {
+    let mut f = fs::File::open(p)?;
+    let mut h = Md5::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+fn set_mtime(p: &Path, ms: i64) {
+    if let Ok(f) = fs::File::options().write(true).open(p) {
+        let _ = f.set_modified(clock::from_ms(ms));
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Name (device or person) that made a Drive version.
+fn origin(f: &RemoteFile) -> String {
+    if let Some(n) = f.properties.get(PROP_DEVICE_NAME).filter(|n| !n.is_empty()) {
+        return n.clone();
+    }
+    match &f.last_modifying_user {
+        Some(u) if !u.is_empty() => format!("Drive web ({u})"),
+        _ => "Drive web".to_string(),
+    }
+}
+
+fn parse_rfc3339_ms(s: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(s).ok().map(|t| t.timestamp_millis())
+}
+
+/// When a Drive version was synced from its origin device.
+fn synced_at(f: &RemoteFile) -> SystemTime {
+    f.properties
+        .get(PROP_SYNCED_AT)
+        .and_then(|s| parse_rfc3339_ms(s))
+        .map_or_else(|| clock::from_ms(f.modified_ms), clock::from_ms)
+}
+
+/// Truncates to at most `max` bytes on a character boundary.
+fn truncate_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+impl<R: Remote> Syncer<R> {
+    fn today(&self) -> chrono::NaiveDate {
+        DateTime::<Local>::from(self.clock.now()).date_naive()
+    }
+
+    fn emit(&self, pair: &str, action: Action, path: &str, device: Option<String>, detail: Option<String>) {
+        (self.log)(Event {
+            time_ms: clock::to_ms(self.clock.now()),
+            pair: pair.to_string(),
+            action,
+            path: path.to_string(),
+            device,
+            detail,
+        });
+    }
+
+    /// Whether local files differ from the saved state (cheap: no hashing, no network).
+    /// Used to skip a cycle when nothing changed anywhere.
+    pub fn local_changed(&self, pair: &PairConfig) -> bool {
+        let Ok(st) = PairState::load(&PairState::path_for(&self.state_dir, &pair.id)) else {
+            return true;
+        };
+        if st.last_sync_ms.is_none() {
+            return true;
+        }
+        let Ok((local, _, _)) = scan_local(&pair.local_path, &self.recovery_root, self.os) else {
+            return true;
+        };
+        if local.len() != st.entries.len() {
+            return true;
+        }
+        local.iter().any(|(k, l)| match st.entries.get(k) {
+            None => true,
+            Some(e) => {
+                e.is_dir != l.is_dir || (!l.is_dir && (l.size != e.local_size || l.mod_ns != e.local_mod_ns))
+            }
+        })
+    }
+
+    /// Runs one full two-way sync of a pair.
+    pub async fn sync_pair(&self, pair: &PairConfig) -> Result<SyncResult, SyncError> {
+        let state_path = PairState::path_for(&self.state_dir, &pair.id);
+        let mut st = PairState::load(&state_path)?;
+        if !st.root_id.is_empty() && st.root_id != pair.remote_id {
+            st = PairState::default();
+        }
+        st.root_id.clone_from(&pair.remote_id);
+
+        let root = match self.remote.get_file(&pair.remote_id).await {
+            Ok(f) => f,
+            Err(RemoteError::NotFound(_)) => return Err(SyncError::RemoteMissing),
+            Err(e) => return Err(e.into()),
+        };
+        if root.trashed || !root.is_folder() {
+            return Err(SyncError::RemoteMissing);
+        }
+        if !root.can_add_children {
+            return Err(SyncError::NoEditAccess);
+        }
+        match fs::metadata(&pair.local_path) {
+            Ok(m) if m.is_dir() => {}
+            _ if !st.entries.is_empty() => {
+                return Err(SyncError::SafetyStop(format!(
+                    "the local folder {} is missing (is a drive unplugged?). Nothing was changed.",
+                    pair.local_path.display()
+                )));
+            }
+            _ => fs::create_dir_all(&pair.local_path)?,
+        }
+
+        let mut run = Run {
+            s: self,
+            pair,
+            st,
+            local: BTreeMap::new(),
+            links: BTreeMap::new(),
+            remote: BTreeMap::new(),
+            native: BTreeMap::new(),
+            res: SyncResult::default(),
+            dirty: 0,
+            devs: BTreeMap::new(),
+            remote_kids: HashMap::new(),
+            state_path,
+        };
+        let (local, links, warns) = scan_local(&pair.local_path, &self.recovery_root, self.os)?;
+        run.local = local;
+        run.links = links;
+        for (rel, msg) in warns {
+            run.warn(&rel, &msg);
+        }
+        run.list_remote().await?;
+        run.safety_check()?;
+        run.reconcile().await;
+        run.sync_links();
+
+        run.st.last_sync_ms = Some(clock::to_ms(self.clock.now()));
+        run.st.save(&run.state_path)?;
+        run.res.files = run.st.file_count();
+        let mut devices: Vec<DeviceSeen> = run.devs.into_values().collect();
+        devices.sort_by_key(|d| std::cmp::Reverse(d.last_sync_ms));
+        run.res.devices = devices;
+        Ok(run.res)
+    }
+}
+
+struct Run<'a, R> {
+    s: &'a Syncer<R>,
+    pair: &'a PairConfig,
+    st: PairState,
+    local: BTreeMap<String, LocalEntry>,
+    links: BTreeMap<String, PathBuf>,
+    remote: BTreeMap<String, RemoteEntry>,
+    native: BTreeMap<String, RemoteEntry>,
+    res: SyncResult,
+    dirty: usize,
+    devs: BTreeMap<String, DeviceSeen>,
+    remote_kids: HashMap<String, i64>,
+    state_path: PathBuf,
+}
+
+impl<R: Remote> Run<'_, R> {
+    fn key(&self, rel: &str) -> String {
+        key_of(rel, self.s.os)
+    }
+
+    fn abs(&self, rel: &str) -> PathBuf {
+        rel.split('/')
+            .fold(self.pair.local_path.clone(), |p, part| p.join(part))
+    }
+
+    fn emit(&self, action: Action, path: &str, device: Option<String>, detail: Option<String>) {
+        self.s.emit(&self.pair.remote_name, action, path, device, detail);
+    }
+
+    fn warn(&mut self, rel: &str, msg: &str) {
+        self.res.skipped += 1;
+        self.emit(Action::Warn, rel, None, Some(msg.to_string()));
+    }
+
+    fn fail(&mut self, rel: &str, msg: impl fmt::Display) {
+        self.res.errors += 1;
+        self.emit(Action::Error, rel, None, Some(msg.to_string()));
+    }
+
+    fn props(&self) -> Props {
+        let max = MAX_PROPERTY_BYTES - PROP_DEVICE_NAME.len();
+        let mut p = Props::new();
+        p.insert(PROP_DEVICE_ID.into(), self.s.device_id.clone());
+        p.insert(
+            PROP_DEVICE_NAME.into(),
+            truncate_bytes(&self.s.device_name, max).to_string(),
+        );
+        p.insert(
+            PROP_SYNCED_AT.into(),
+            DateTime::<Utc>::from(self.s.clock.now()).to_rfc3339_opts(SecondsFormat::Secs, true),
+        );
+        p
+    }
+
+    fn save_soon(&mut self) {
+        self.dirty += 1;
+        if self.dirty >= 25 {
+            self.dirty = 0;
+            let _ = self.st.save(&self.state_path);
+        }
+    }
+
+    fn note_device(&mut self, f: &RemoteFile) {
+        let Some(name) = f.properties.get(PROP_DEVICE_NAME).filter(|n| !n.is_empty()) else {
+            return;
+        };
+        let at = f.properties.get(PROP_SYNCED_AT).and_then(|s| parse_rfc3339_ms(s));
+        let d = self.devs.entry(name.clone()).or_insert_with(|| DeviceSeen {
+            name: name.clone(),
+            ..DeviceSeen::default()
+        });
+        d.files += 1;
+        if at > d.last_sync_ms {
+            d.last_sync_ms = at;
+        }
+    }
+
+    async fn list_remote(&mut self) -> Result<(), RemoteError> {
+        let s = self.s;
+        let os = s.os;
+        let mut queue = VecDeque::from([(self.pair.remote_id.clone(), String::new())]);
+        while let Some((id, rel)) = queue.pop_front() {
+            let kids = s.remote.list_children(&id).await?;
+            let mut chosen: BTreeMap<String, RemoteEntry> = BTreeMap::new();
+            for f in kids {
+                if f.trashed || f.is_shortcut() {
+                    continue;
+                }
+                let child = join_rel(&rel, &f.name);
+                if !valid_name(&f.name, os) {
+                    self.warn(
+                        &child,
+                        "this name cannot be used as a file name on this computer; skipped",
+                    );
+                    continue;
+                }
+                let entry = RemoteEntry {
+                    rel: child.clone(),
+                    file: f,
+                    parent: id.clone(),
+                };
+                if entry.file.is_google_native() {
+                    self.native
+                        .insert(key_of(&format!("{child}{LINK_SUFFIX}"), os), entry);
+                    continue;
+                }
+                let k = key_of(&child, os);
+                if let Some(prev) = chosen.get(&k) {
+                    // Drive allows two items with one name; keep the newest.
+                    let newer = entry.file.modified_ms > prev.file.modified_ms
+                        && entry.file.is_folder() == prev.file.is_folder();
+                    let dropped = if newer {
+                        prev.rel.clone()
+                    } else {
+                        entry.rel.clone()
+                    };
+                    if newer {
+                        chosen.insert(k, entry);
+                    }
+                    self.warn(
+                        &dropped,
+                        "another item in this Drive folder has the same name; only the newest is synced",
+                    );
+                    continue;
+                }
+                chosen.insert(k, entry);
+            }
+            let parent_key = key_of(&rel, os);
+            for (k, e) in chosen {
+                *self.remote_kids.entry(parent_key.clone()).or_insert(0) += 1;
+                if e.file.is_folder() {
+                    queue.push_back((e.file.id.clone(), e.rel.clone()));
+                } else {
+                    self.note_device(&e.file);
+                }
+                self.remote.insert(k, e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops when one side is suddenly empty but used to have files: usually an
+    /// unmounted disk or a wrong folder, not a real mass delete (SAFE-001/002).
+    fn safety_check(&self) -> Result<(), SyncError> {
+        let known = self.st.file_count();
+        if known < 5 {
+            return Ok(());
+        }
+        let local_files = self.local.values().filter(|l| !l.is_dir).count();
+        let remote_files = self.remote.values().filter(|r| !r.file.is_folder()).count();
+        if local_files == 0 && remote_files > 0 {
+            return Err(SyncError::SafetyStop(format!(
+                "the local folder is empty but {known} files were synced before. Nothing was changed. \
+                 If you emptied it on purpose, remove this folder pair and add it again."
+            )));
+        }
+        if remote_files == 0 && local_files > 0 {
+            return Err(SyncError::SafetyStop(format!(
+                "the Drive folder is empty but {known} files were synced before. Nothing was changed. \
+                 If you emptied it on purpose, remove this folder pair and add it again."
+            )));
+        }
+        Ok(())
+    }
+
+    async fn reconcile(&mut self) {
+        let mut keys: BTreeSet<String> = BTreeSet::new();
+        keys.extend(self.local.keys().cloned());
+        keys.extend(self.remote.keys().cloned());
+        keys.extend(self.st.entries.keys().cloned());
+
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for k in keys {
+            let (l, re, e) = (self.local.get(&k), self.remote.get(&k), self.st.entries.get(&k));
+            if let (Some(l), Some(re)) = (l, re) {
+                if l.is_dir != re.file.is_folder() {
+                    let rel = l.rel.clone();
+                    self.warn(
+                        &rel,
+                        "this is a file on one side and a folder on the other; skipped",
+                    );
+                    continue;
+                }
+            }
+            let is_dir = l
+                .map(|l| l.is_dir)
+                .or(re.map(|r| r.file.is_folder()))
+                .or(e.map(|e| e.is_dir))
+                .unwrap_or(false);
+            if is_dir {
+                dirs.push(k);
+            } else {
+                files.push(k);
+            }
+        }
+
+        let mut gone_remote = BTreeSet::new(); // folders deleted on Drive
+        let mut gone_local = BTreeSet::new(); // folders deleted locally
+        for k in &dirs {
+            let l = self.local.get(k).cloned();
+            let re = self.remote.get(k).cloned();
+            let has_state = self.st.entries.contains_key(k);
+            match (l, re) {
+                (Some(l), Some(re)) => {
+                    self.st.entries.insert(
+                        k.clone(),
+                        StateEntry {
+                            rel: l.rel,
+                            id: re.file.id,
+                            is_dir: true,
+                            ..StateEntry::default()
+                        },
+                    );
+                }
+                (Some(l), None) if !has_state => {
+                    if let Err(e) = self.ensure_remote_dir(&l.rel).await {
+                        self.fail(&l.rel, e);
+                    }
+                }
+                (None, Some(re)) if !has_state => {
+                    if let Err(e) = fs::create_dir_all(self.abs(&re.rel)) {
+                        self.fail(&re.rel, e);
+                        continue;
+                    }
+                    self.local.insert(
+                        k.clone(),
+                        LocalEntry {
+                            rel: re.rel.clone(),
+                            is_dir: true,
+                            size: 0,
+                            mtime: UNIX_EPOCH,
+                            mod_ns: 0,
+                            mod_ms: 0,
+                        },
+                    );
+                    self.st.entries.insert(
+                        k.clone(),
+                        StateEntry {
+                            rel: re.rel,
+                            id: re.file.id,
+                            is_dir: true,
+                            ..StateEntry::default()
+                        },
+                    );
+                }
+                (Some(_), None) => {
+                    gone_remote.insert(k.clone());
+                }
+                (None, Some(_)) => {
+                    gone_local.insert(k.clone());
+                }
+                (None, None) => {
+                    self.st.entries.remove(k);
+                }
+            }
+        }
+
+        for k in &files {
+            self.sync_file(k).await;
+        }
+
+        // Folders deleted on the other side, deepest first, once empty.
+        for k in dirs.iter().rev() {
+            if gone_remote.contains(k) {
+                let Some(l) = self.local.get(k).cloned() else {
+                    continue;
+                };
+                self.st.entries.remove(k);
+                if fs::remove_dir(self.abs(&l.rel)).is_ok() {
+                    self.local.remove(k);
+                } else if let Err(e) = self.ensure_remote_dir(&l.rel).await {
+                    // Something new is inside: keep it and put the folder back on Drive.
+                    self.fail(&l.rel, e);
+                }
+            } else if gone_local.contains(k) {
+                let Some(re) = self.remote.get(k).cloned() else {
+                    continue;
+                };
+                if self.remote_kids.get(k).copied().unwrap_or(0) > 0 {
+                    // Drive still has items in it (something new arrived): bring the folder back.
+                    let _ = fs::create_dir_all(self.abs(&re.rel));
+                    self.st.entries.insert(
+                        k.clone(),
+                        StateEntry {
+                            rel: re.rel,
+                            id: re.file.id,
+                            is_dir: true,
+                            ..StateEntry::default()
+                        },
+                    );
+                    continue;
+                }
+                match self.s.remote.trash(&re.file.id, Some(&re.parent)).await {
+                    Ok(()) => {
+                        self.res.trashed_remote += 1;
+                        self.emit(
+                            Action::Trash,
+                            &re.rel,
+                            Some(self.s.device_name.clone()),
+                            Some("folder deleted on this device".into()),
+                        );
+                        self.st.entries.remove(k);
+                        self.remote.remove(k);
+                        let pk = self.key(parent_rel(&re.rel));
+                        *self.remote_kids.entry(pk).or_insert(0) -= 1;
+                    }
+                    Err(e) => self.fail(&re.rel, e),
+                }
+            }
+        }
+    }
+
+    fn unchanged_since_scan(&self, l: &LocalEntry) -> bool {
+        fs::metadata(self.abs(&l.rel))
+            .is_ok_and(|m| m.len() == l.size && m.modified().is_ok_and(|t| t == l.mtime))
+    }
+
+    async fn sync_file(&mut self, k: &str) {
+        let l = self.local.get(k).cloned();
+        let re = self.remote.get(k).cloned();
+        let e = self.st.entries.get(k).cloned();
+        self.save_soon();
+
+        if let Some(l) = &l {
+            let recent = self
+                .s
+                .clock
+                .now()
+                .duration_since(l.mtime)
+                .is_ok_and(|d| d < self.s.settle);
+            let differs = e
+                .as_ref()
+                .is_none_or(|e| l.size != e.local_size || l.mod_ns != e.local_mod_ns);
+            if recent && differs {
+                return; // still being written; the next run picks it up (SYNC-023)
+            }
+        }
+
+        let mut local_changed = false;
+        if let Some(l) = &l {
+            local_changed = e
+                .as_ref()
+                .is_none_or(|e| l.size != e.local_size || l.mod_ns != e.local_mod_ns);
+            if let Some(e) = e.as_ref().filter(|e| local_changed && l.size == e.size) {
+                if let (Some(m), Ok(sum)) = (&e.md5, file_md5(&self.abs(&l.rel))) {
+                    if *m == sum {
+                        // Only the timestamp moved (SYNC-005).
+                        local_changed = false;
+                        if let Some(ent) = self.st.entries.get_mut(k) {
+                            ent.local_mod_ns = l.mod_ns;
+                            ent.local_size = l.size;
+                        }
+                    }
+                }
+            }
+        }
+        let remote_changed = match (&re, &e) {
+            (Some(re), Some(e)) => {
+                re.file.id != e.id
+                    || re.file.md5 != e.md5
+                    || (re.file.md5.is_none() && re.file.modified_ms != e.remote_mod_ms)
+            }
+            (Some(_), None) => true,
+            _ => false,
+        };
+
+        match (l, re) {
+            (Some(l), Some(re)) => {
+                if e.is_none() || (local_changed && remote_changed) {
+                    if let Some(rm) = &re.file.md5 {
+                        if l.size == re.file.size && file_md5(&self.abs(&l.rel)).is_ok_and(|s| &s == rm) {
+                            self.record(k, &l.rel, &re.file); // identical (SYNC-006)
+                            return;
+                        }
+                    }
+                    self.conflict(k, &l, &re).await;
+                } else if local_changed {
+                    self.upload(k, &l, Some(&re)).await;
+                } else if remote_changed {
+                    self.download(k, &re, Some(&l)).await;
+                }
+            }
+            (Some(l), None) => {
+                if e.is_none() || local_changed {
+                    self.st.entries.remove(k); // the Drive copy is gone; upload as new (SYNC-012)
+                    self.upload(k, &l, None).await;
+                    return;
+                }
+                // Deleted on Drive and unchanged here: keep a copy in recovery (SYNC-010).
+                let me = self.s.device_name.clone();
+                match self.recover_local(&l, &me, l.mtime, "deleted on Drive") {
+                    Ok(()) => {
+                        self.st.entries.remove(k);
+                        self.local.remove(k);
+                    }
+                    Err(err) => self.fail(&l.rel, err),
+                }
+            }
+            (None, Some(re)) => {
+                if e.is_none() || remote_changed {
+                    self.st.entries.remove(k);
+                    self.download(k, &re, None).await; // SYNC-011
+                    return;
+                }
+                // Deleted here and unchanged on Drive: Drive trash (SYNC-009).
+                match self.s.remote.trash(&re.file.id, Some(&re.parent)).await {
+                    Ok(()) => {
+                        self.res.trashed_remote += 1;
+                        self.emit(
+                            Action::Trash,
+                            &re.rel,
+                            Some(self.s.device_name.clone()),
+                            Some("deleted on this device".into()),
+                        );
+                        self.st.entries.remove(k);
+                        self.remote.remove(k);
+                        let pk = self.key(parent_rel(&re.rel));
+                        *self.remote_kids.entry(pk).or_insert(0) -= 1;
+                    }
+                    Err(err) => self.fail(&re.rel, err),
+                }
+            }
+            (None, None) => {
+                self.st.entries.remove(k);
+            }
+        }
+    }
+
+    /// Both sides changed: the newest version wins; the other goes to recovery.
+    async fn conflict(&mut self, k: &str, l: &LocalEntry, re: &RemoteEntry) {
+        self.res.conflicts += 1;
+        if l.mod_ms > re.file.modified_ms {
+            if let Err(err) = self.recover_remote(re, "older than this device's copy").await {
+                self.fail(&l.rel, err);
+                return;
+            }
+            self.emit(
+                Action::Conflict,
+                &l.rel,
+                Some(self.s.device_name.clone()),
+                Some("both sides changed; kept this device's newer version".into()),
+            );
+            self.upload(k, l, Some(re)).await;
+        } else {
+            if !self.unchanged_since_scan(l) {
+                return;
+            }
+            let from = origin(&re.file);
+            let me = self.s.device_name.clone();
+            if let Err(err) = self.recover_local(l, &me, l.mtime, &format!("older than the copy from {from}"))
+            {
+                self.fail(&l.rel, err);
+                return;
+            }
+            self.emit(
+                Action::Conflict,
+                &l.rel,
+                Some(from.clone()),
+                Some(format!("both sides changed; kept the newer version from {from}")),
+            );
+            self.local.remove(k);
+            self.download(k, re, None).await;
+        }
+    }
+
+    fn recover_local(&mut self, l: &LocalEntry, from: &str, synced: SystemTime, why: &str) -> io::Result<()> {
+        let dst = recovery_dest(
+            &self.s.recovery_root,
+            from,
+            self.s.today(),
+            synced,
+            &self.pair.remote_name,
+            &l.rel,
+        );
+        move_file(&self.abs(&l.rel), &dst)?;
+        self.res.recovered += 1;
+        self.emit(
+            Action::Recover,
+            &l.rel,
+            Some(from.to_string()),
+            Some(format!("{why}; saved to {}", dst.display())),
+        );
+        Ok(())
+    }
+
+    async fn recover_remote(&mut self, re: &RemoteEntry, why: &str) -> Result<(), String> {
+        let from = origin(&re.file);
+        let dst = recovery_dest(
+            &self.s.recovery_root,
+            &from,
+            self.s.today(),
+            synced_at(&re.file),
+            &self.pair.remote_name,
+            &re.rel,
+        );
+        self.fetch(re, &dst).await?;
+        self.res.recovered += 1;
+        self.emit(
+            Action::Recover,
+            &re.rel,
+            Some(from),
+            Some(format!("{why}; saved to {}", dst.display())),
+        );
+        Ok(())
+    }
+
+    /// Downloads to `<dest>.gdsync-part`, checks the MD5, then renames into place.
+    async fn fetch(&self, re: &RemoteEntry, dest: &Path) -> Result<(), String> {
+        if let Some(dir) = dest.parent() {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let mut tmp_name = dest.as_os_str().to_owned();
+        tmp_name.push(PART_SUFFIX);
+        let tmp = PathBuf::from(tmp_name);
+        if let Err(e) = self.s.remote.download_to(&re.file.id, &tmp).await {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        if let Some(want) = &re.file.md5 {
+            match file_md5(&tmp) {
+                Ok(got) if &got == want => {}
+                Ok(_) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err("downloaded file is damaged (checksum mismatch); will retry".into());
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.to_string());
+                }
+            }
+        }
+        if let Err(e) = fs::rename(&tmp, dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        set_mtime(dest, re.file.modified_ms);
+        Ok(())
+    }
+
+    /// Writes the Drive version into the mirror. `expect` is the local file seen
+    /// in the scan; if it changed since, the download waits for the next run (SEC-021).
+    async fn download(&mut self, k: &str, re: &RemoteEntry, expect: Option<&LocalEntry>) {
+        let rel = expect.map_or_else(|| re.rel.clone(), |l| l.rel.clone());
+        let abs = self.abs(&rel);
+        match expect {
+            Some(l) if !self.unchanged_since_scan(l) => return,
+            None if abs.symlink_metadata().is_ok() => return,
+            _ => {}
+        }
+        if let Err(err) = self.fetch(re, &abs).await {
+            self.fail(&rel, err);
+            return;
+        }
+        let Ok(md) = fs::metadata(&abs) else {
+            self.fail(&rel, "file vanished after download");
+            return;
+        };
+        let mtime = md.modified().unwrap_or(UNIX_EPOCH);
+        self.local.insert(
+            k.to_string(),
+            LocalEntry {
+                rel: rel.clone(),
+                is_dir: false,
+                size: md.len(),
+                mtime,
+                mod_ns: clock::to_ns(mtime),
+                mod_ms: clock::to_ms(mtime),
+            },
+        );
+        self.record(k, &rel, &re.file);
+        self.res.downloaded += 1;
+        self.emit(Action::Download, &rel, Some(origin(&re.file)), None);
+    }
+
+    /// Sends the local file to Drive, updating `re` when it exists.
+    async fn upload(&mut self, k: &str, l: &LocalEntry, re: Option<&RemoteEntry>) {
+        let abs = self.abs(&l.rel);
+        let sum = match file_md5(&abs) {
+            Ok(s) => s,
+            Err(err) => {
+                self.fail(&l.rel, err);
+                return;
+            }
+        };
+        let props = self.props();
+        let s = self.s;
+        let result = match re {
+            Some(re) => s
+                .remote
+                .update(&re.file.id, &abs, l.mod_ms, &props)
+                .await
+                .map(|f| (f, re.parent.clone())),
+            None => match self.ensure_remote_dir(parent_rel(&l.rel)).await {
+                Ok(parent) => s
+                    .remote
+                    .upload(&parent, base_name(&l.rel), &abs, l.mod_ms, &props)
+                    .await
+                    .map(|f| (f, parent)),
+                Err(err) => Err(err),
+            },
+        };
+        let (f, parent) = match result {
+            Ok(x) => x,
+            Err(err) => {
+                self.fail(&l.rel, err);
+                return;
+            }
+        };
+        if re.is_none() {
+            let pk = self.key(parent_rel(&l.rel));
+            *self.remote_kids.entry(pk).or_insert(0) += 1;
+        }
+        self.remote.insert(
+            k.to_string(),
+            RemoteEntry {
+                rel: l.rel.clone(),
+                file: f.clone(),
+                parent,
+            },
+        );
+
+        if f.md5.as_deref().is_some_and(|m| m != sum) {
+            // Drive got different bytes (file changed while uploading, or damage).
+            // Record it so the next run sees a local change and uploads again (SYNC-030).
+            self.st.entries.insert(
+                k.to_string(),
+                StateEntry {
+                    rel: l.rel.clone(),
+                    id: f.id.clone(),
+                    is_dir: false,
+                    md5: f.md5.clone(),
+                    size: f.size,
+                    remote_mod_ms: f.modified_ms,
+                    local_mod_ns: i64::MIN,
+                    local_size: l.size,
+                },
+            );
+            self.fail(&l.rel, "Drive received different content than this file (it may have changed during upload); will retry");
+            return;
+        }
+        self.record(k, &l.rel, &f);
+        self.note_device(&f);
+        self.res.uploaded += 1;
+        self.emit(Action::Upload, &l.rel, Some(self.s.device_name.clone()), None);
+    }
+
+    /// Saves the in-sync state of a file.
+    fn record(&mut self, k: &str, rel: &str, f: &RemoteFile) {
+        let mut e = StateEntry {
+            rel: rel.to_string(),
+            id: f.id.clone(),
+            is_dir: false,
+            md5: f.md5.clone(),
+            size: f.size,
+            remote_mod_ms: f.modified_ms,
+            local_mod_ns: 0,
+            local_size: 0,
+        };
+        if let Ok(md) = fs::metadata(self.abs(rel)) {
+            e.local_mod_ns = clock::to_ns(md.modified().unwrap_or(UNIX_EPOCH));
+            e.local_size = md.len();
+        }
+        self.st.entries.insert(k.to_string(), e);
+    }
+
+    /// Returns the Drive folder ID for `rel`, creating missing folders top-down.
+    async fn ensure_remote_dir(&mut self, rel: &str) -> Result<String, RemoteError> {
+        let mut parent_id = self.pair.remote_id.clone();
+        if rel.is_empty() {
+            return Ok(parent_id);
+        }
+        let s = self.s;
+        let mut cur = String::new();
+        for part in rel.split('/') {
+            let parent_rel_s = cur.clone();
+            cur = join_rel(&cur, part);
+            let k = self.key(&cur);
+            if let Some(re) = self.remote.get(&k) {
+                if !re.file.is_folder() {
+                    return Err(RemoteError::Other(format!(
+                        "{cur} is a file on Drive, not a folder"
+                    )));
+                }
+                parent_id = re.file.id.clone();
+                let id = parent_id.clone();
+                self.st.entries.insert(
+                    k,
+                    StateEntry {
+                        rel: cur.clone(),
+                        id,
+                        is_dir: true,
+                        ..StateEntry::default()
+                    },
+                );
+                continue;
+            }
+            let props = self.props();
+            let f = s.remote.create_folder(&parent_id, part, &props).await?;
+            let pk = self.key(&parent_rel_s);
+            *self.remote_kids.entry(pk).or_insert(0) += 1;
+            self.remote.insert(
+                k.clone(),
+                RemoteEntry {
+                    rel: cur.clone(),
+                    file: f.clone(),
+                    parent: parent_id.clone(),
+                },
+            );
+            self.st.entries.insert(
+                k,
+                StateEntry {
+                    rel: cur.clone(),
+                    id: f.id.clone(),
+                    is_dir: true,
+                    ..StateEntry::default()
+                },
+            );
+            self.emit(Action::Mkdir, &cur, Some(self.s.device_name.clone()), None);
+            parent_id = f.id;
+        }
+        Ok(parent_id)
+    }
+
+    /// Writes a small HTML link file for each Google Doc/Sheet/Slide and removes
+    /// link files whose document is gone (SYNC-018/019).
+    fn sync_links(&mut self) {
+        let natives: Vec<(String, RemoteEntry)> =
+            self.native.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (k, re) in natives {
+            if self.links.remove(&k).is_some() {
+                continue;
+            }
+            let link_name = format!("{}{LINK_SUFFIX}", base_name(&re.rel));
+            if !valid_name(&link_name, self.s.os) {
+                continue;
+            }
+            let target = self.abs(&re.rel);
+            if !target.parent().is_some_and(Path::is_dir) {
+                continue;
+            }
+            let url = re
+                .file
+                .web_view_link
+                .clone()
+                .unwrap_or_else(|| format!("https://drive.google.com/open?id={}", re.file.id));
+            let (n, u) = (html_escape(&re.file.name), html_escape(&url));
+            let body = format!(
+                "<!doctype html>\n<meta charset=\"utf-8\">\n<title>{n}</title>\n\
+                 <meta http-equiv=\"refresh\" content=\"0; url={u}\">\n<a href=\"{u}\">Open {n} in Google Drive</a>\n"
+            );
+            let mut p = target.into_os_string();
+            p.push(LINK_SUFFIX);
+            let _ = fs::write(PathBuf::from(p), body);
+        }
+        for p in std::mem::take(&mut self.links).into_values() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_send<R: Remote + 'static>(s: &'static Syncer<R>, p: &'static PairConfig) {
+    fn is_send<T: Send>(_: &T) {}
+    is_send(&s.sync_pair(p));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_on_char_boundary() {
+        assert_eq!(truncate_bytes("abc", 10), "abc");
+        assert_eq!(truncate_bytes("ক্ক", 4), "ক");
+    }
+
+    #[test]
+    fn escape() {
+        assert_eq!(
+            html_escape("<a href=\"x\">&'"),
+            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
+        );
+    }
+
+    #[test]
+    fn origin_names() {
+        let mut f = RemoteFile::default();
+        assert_eq!(origin(&f), "Drive web");
+        f.last_modifying_user = Some("Al".into());
+        assert_eq!(origin(&f), "Drive web (Al)");
+        f.properties.insert(PROP_DEVICE_NAME.into(), "pc".into());
+        assert_eq!(origin(&f), "pc");
+    }
+
+    #[test]
+    fn os_name_check_uses_names_module() {
+        assert!(!valid_name("..", Os::Linux));
+    }
+}

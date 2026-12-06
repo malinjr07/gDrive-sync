@@ -1,0 +1,6 @@
+/target
+/dist
+/node_modules
+/test-reports
+/src-tauri/gen
+*.log
