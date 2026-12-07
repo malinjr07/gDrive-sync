@@ -7,6 +7,7 @@ export const getState = () => invoke("get_state");
 export const login = () => invoke("login");
 export const logout = () => invoke("logout");
 export const listDriveFolders = (parent) => invoke("list_drive_folders", { parent });
+export const searchDriveFolders = (text) => invoke("search_drive_folders", { text });
 export const resolveDriveFolder = (query) => invoke("resolve_drive_folder", { query });
 export const pickLocalFolder = () => invoke("pick_folder");
 export const pickRecoveryFolder = () => invoke("pick_folder");

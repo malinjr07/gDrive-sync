@@ -67,3 +67,48 @@ label.check { display: flex; gap: 8px; align-items: center; margin: 12px 0; }
 hr { border: none; border-top: 1px solid var(--line); margin: 20px 0; }
 .card.center { text-align: center; max-width: 520px; margin: 60px auto; padding: 36px 28px; }
 .btn.big { font-size: 16px; padding: 10px 22px; margin: 12px 0; }
+
+/* ----- Add-folder dialog, styled after Google Drive's "Move" dialog ----- */
+.drive-dlg { width: min(620px, 100%); padding: 24px 0 16px; border-radius: 28px; box-shadow: 0 4px 24px rgba(0, 0, 0, 0.25); }
+.drive-dlg > * { padding-left: 24px; padding-right: 24px; }
+.dlg-title { font-size: 24px; font-weight: 400; margin: 0 0 16px; }
+.loc-row { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+.loc-chip { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--muted); border-radius: 8px; padding: 6px 12px; font-size: 14px; max-width: 100%; overflow: hidden; }
+.loc-chip .ico { width: 18px; height: 18px; flex: none; }
+.crumb { font: inherit; background: none; border: none; padding: 0; color: var(--accent); cursor: pointer; }
+.crumb:hover { text-decoration: underline; }
+.crumb-sep { color: var(--muted); }
+.crumb-cur { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dtabs { display: flex; align-items: flex-end; justify-content: space-between; border-bottom: 1px solid var(--line); padding-left: 24px; padding-right: 16px; margin: 0; }
+.dtab-list { display: flex; gap: 8px; }
+.dtab { font: inherit; font-size: 14px; background: none; border: none; padding: 10px 14px 12px; color: var(--text); cursor: pointer; border-bottom: 3px solid transparent; border-radius: 3px 3px 0 0; }
+.dtab[aria-pressed="true"] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 500; }
+.dtab:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.icon-btn { background: none; border: none; width: 40px; height: 40px; border-radius: 50%; cursor: pointer; color: var(--text); display: inline-flex; align-items: center; justify-content: center; font-size: 22px; line-height: 1; }
+.icon-btn:hover { background: color-mix(in srgb, var(--text) 8%, transparent); }
+.icon-btn .ico { width: 22px; height: 22px; }
+.search-row { display: flex; align-items: center; gap: 8px; margin: 12px 24px 0; padding: 0 12px !important; background: var(--bg); border-radius: 24px; }
+.search-row input { border: none !important; background: transparent !important; padding: 10px 0 !important; }
+.search-row .ico { width: 20px; height: 20px; color: var(--muted); }
+.flist { list-style: none; margin: 0; padding: 6px 0 !important; height: 300px; overflow: auto; }
+.flist li { display: flex; align-items: center; gap: 14px; padding: 6px 16px 6px 24px; min-height: 40px; cursor: pointer; font-size: 14px; }
+.flist li:hover { background: color-mix(in srgb, var(--text) 6%, transparent); }
+.flist li.sel { background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--text); }
+.flist li.disabled { opacity: 0.5; cursor: not-allowed; }
+.flist li.empty { cursor: default; color: var(--muted); padding: 24px; }
+.flist .ico { width: 20px; height: 20px; flex: none; color: var(--muted); }
+.flist .fname { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.flist .meta { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.flist .chev, .flist .open-btn { color: var(--muted); font-size: 22px; width: 32px; height: 32px; }
+.flist .chev { text-align: center; }
+.ico { fill: currentColor; }
+.dlg-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; }
+.btn.text { border: none; background: none; color: var(--accent); font-weight: 500; padding: 10px 16px; border-radius: 20px; }
+.btn.text:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.btn.pill { border-radius: 20px; padding: 10px 24px; background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 500; }
+.btn.pill:disabled { background: color-mix(in srgb, var(--text) 12%, transparent); border-color: transparent; color: var(--muted); opacity: 1; }
+#step-local { padding-top: 4px; }
+.drive-dlg > #step-remote { padding-left: 0; padding-right: 0; }
+#step-remote .loc-row { padding: 0 24px; }
+.search-row:focus-within { outline: 2px solid var(--focus); }
+.search-row input:focus-visible { outline: none; }

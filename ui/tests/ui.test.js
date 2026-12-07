@@ -24,6 +24,7 @@ function fakeApi(state) {
     login: vi.fn(async () => {}),
     logout: vi.fn(async () => {}),
     listDriveFolders: vi.fn(async () => []),
+    searchDriveFolders: vi.fn(async () => []),
     resolveDriveFolder: vi.fn(async () => null),
     pickLocalFolder: vi.fn(async () => "/home/u/Work"),
     pickRecoveryFolder: vi.fn(async () => "/home/u/Rec"),
@@ -155,14 +156,19 @@ describe("UI-003 / UI-004 add-folder flow", () => {
     await app.refresh();
     await click("#add-pair");
     expect(visible("#add-dialog")).toBe(true);
+    // All locations: the four places, like Drive's own dialog
+    const places = [...root.querySelectorAll("#remote-list [data-place]")].map((li) => li.dataset.folder);
+    expect(places).toEqual(["root", "drives", "computers", "shared"]);
+    await click("#remote-list [data-folder='root']");
     expect(api.listDriveFolders).toHaveBeenCalledWith("root");
+    expect($("#current-location").textContent).toContain("My Drive");
 
     const items = root.querySelectorAll("#remote-list [data-folder]");
     const ro = [...items].find((li) => li.dataset.folder === "ro");
     expect(ro.getAttribute("aria-disabled")).toBe("true");
     ro.click();
     await flush();
-    expect($("#add-next").disabled).toBe(true); // UI-003
+    expect($("#add-next").textContent).not.toContain("Read Only"); // UI-003: view-only rows cannot be picked
 
     [...items].find((li) => li.dataset.folder === "fid").click();
     await flush();
@@ -182,7 +188,7 @@ describe("UI-003 / UI-004 add-folder flow", () => {
     app = createApp(root, api, { pollMs: 0 });
     await app.refresh();
     await click("#add-pair");
-    await click("[data-source='shared']");
+    await click("#remote-list [data-folder='shared']");
     expect(api.listDriveFolders).toHaveBeenLastCalledWith("shared");
     root.querySelector("#remote-list [data-folder='fid']").click();
     await flush();
@@ -191,6 +197,54 @@ describe("UI-003 / UI-004 add-folder flow", () => {
     await click("#add-next");
     expect($("#add-error").textContent).toContain("overlaps");
     expect(visible("#add-dialog")).toBe(true);
+  });
+});
+
+describe("UI-009b picker places, tabs and search", () => {
+  it("lists shared drives and computers, opens folders, and selects the folder being viewed", async () => {
+    const api = fakeApi(() => baseState());
+    api.listDriveFolders.mockImplementation(async (p) =>
+      p === "drives"
+        ? [{ id: "d1", name: "Team Drive", owner: "Shared drive", can_edit: true }]
+        : p === "computers"
+          ? [{ id: "c1", name: "My Laptop", owner: "me", can_edit: true }]
+          : [{ id: "sub", name: "Rimarufzu-Download", owner: "me", can_edit: true }],
+    );
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("#add-pair");
+    await click("#remote-list [data-folder='drives']");
+    expect(api.listDriveFolders).toHaveBeenLastCalledWith("drives");
+    expect($("#remote-list").textContent).toContain("Team Drive");
+    await click("#current-location .crumb"); // back to All locations
+    await click("#remote-list [data-folder='computers']");
+    expect(api.listDriveFolders).toHaveBeenLastCalledWith("computers");
+    root.querySelector("#remote-list [data-folder='c1']").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    await flush();
+    await flush();
+    expect(api.listDriveFolders).toHaveBeenLastCalledWith("c1");
+    expect($("#current-location").textContent).toContain("My Laptop");
+    expect($("#add-next").disabled).toBe(false); // the open folder itself can be chosen
+    expect($("#add-next").textContent).toContain("My Laptop");
+  });
+
+  it("Suggested and Starred tabs, and search", async () => {
+    const api = fakeApi(() => baseState());
+    api.searchDriveFolders = vi.fn(async () => [{ id: "s1", name: "Invoices 2026", owner: "me", can_edit: true }]);
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("#add-pair");
+    await click("[data-source='suggested']");
+    expect(api.listDriveFolders).toHaveBeenLastCalledWith("recent");
+    await click("[data-source='starred']");
+    expect(api.listDriveFolders).toHaveBeenLastCalledWith("starred");
+    await click("#folder-search-toggle");
+    type("#folder-search", "2026");
+    $("#folder-search").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await flush();
+    await flush();
+    expect(api.searchDriveFolders).toHaveBeenCalledWith("2026");
+    expect($("#remote-list").textContent).toContain("Invoices 2026");
   });
 });
 

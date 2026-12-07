@@ -214,15 +214,31 @@ pub async fn logout(state: State<'_, AppState>) -> CmdResult<()> {
     state.auth.logout().await.map_err(|e| e.to_string())
 }
 
-/// Folders for the picker: `root`, `shared` or a folder ID.
+/// Folders for the picker: a place (`root`, `shared`, `starred`, `recent`, `drives`, `computers`) or a folder ID.
 #[tauri::command]
 pub async fn list_drive_folders(state: State<'_, AppState>, parent: String) -> CmdResult<Vec<FolderView>> {
-    if parent != "root" && parent != "shared" && !service::valid_drive_id(&parent) {
+    const PLACES: [&str; 6] = ["root", "shared", "starred", "recent", "drives", "computers"];
+    if !PLACES.contains(&parent.as_str()) && !service::valid_drive_id(&parent) {
         return Err("Invalid folder.".into());
     }
     let folders = state
         .drive
         .list_folders(&parent)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(folders.into_iter().map(FolderView::from).collect())
+}
+
+/// Searches folders by name for the picker's search box.
+#[tauri::command]
+pub async fn search_drive_folders(state: State<'_, AppState>, text: String) -> CmdResult<Vec<FolderView>> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > 200 {
+        return Ok(Vec::new());
+    }
+    let folders = state
+        .drive
+        .search_folders(text)
         .await
         .map_err(|e| e.to_string())?;
     Ok(folders.into_iter().map(FolderView::from).collect())

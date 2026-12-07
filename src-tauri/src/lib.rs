@@ -112,6 +112,7 @@ pub fn run() {
             commands::login,
             commands::logout,
             commands::list_drive_folders,
+            commands::search_drive_folders,
             commands::resolve_drive_folder,
             commands::pick_folder,
             commands::add_pair,

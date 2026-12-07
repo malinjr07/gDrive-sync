@@ -454,3 +454,68 @@ fn sec_019_production_client_is_https_only() {
     assert!(client.api_base().starts_with("https://www.googleapis.com/"));
     assert!(client.upload_base().starts_with("https://www.googleapis.com/"));
 }
+
+#[tokio::test]
+async fn net_017_shared_drives_and_computers() {
+    let (server, client, _) = setup().await;
+    Mock::given(path("/drive/v3/drives"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"drives": [
+            {"id": "d1", "name": "Team", "capabilities": {"canAddChildren": true}},
+            {"id": "d2", "name": "Readers", "capabilities": {"canAddChildren": false}}
+        ]})))
+        .mount(&server)
+        .await;
+    let mut laptop = file_json("c1", "My Laptop");
+    laptop["mimeType"] = json!("application/vnd.google-apps.folder");
+    laptop["parents"] = json!([]);
+    laptop["capabilities"] = json!({"canAddChildren": true});
+    let mut normal = file_json("f1", "Inside My Drive");
+    normal["mimeType"] = json!("application/vnd.google-apps.folder");
+    Mock::given(path("/drive/v3/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"files": [laptop, normal]})))
+        .mount(&server)
+        .await;
+
+    let drives = client.list_folders("drives").await.unwrap();
+    assert_eq!(drives.len(), 2);
+    assert!(drives[0].is_folder() && drives[0].can_add_children && !drives[1].can_add_children);
+
+    let computers = client.list_folders("computers").await.unwrap();
+    assert_eq!(
+        computers.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+        ["c1"],
+        "only folders outside My Drive"
+    );
+
+    let reqs = server.received_requests().await.unwrap();
+    let files_req = reqs.iter().find(|r| r.url.path() == "/drive/v3/files").unwrap();
+    let qp: std::collections::HashMap<String, String> = files_req.url.query_pairs().into_owned().collect();
+    assert_eq!(
+        qp["corpora"], "allDrives",
+        "shared drive items need corpora=allDrives"
+    );
+    assert!(qp["q"].contains("'me' in owners"));
+}
+
+#[tokio::test]
+async fn net_018_starred_recent_and_search_queries() {
+    let (server, client, _) = setup().await;
+    Mock::given(path("/drive/v3/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"files": []})))
+        .mount(&server)
+        .await;
+    client.list_folders("starred").await.unwrap();
+    client.list_folders("recent").await.unwrap();
+    client.search_folders("it's").await.unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let qp = |i: usize| -> std::collections::HashMap<String, String> {
+        reqs[i].url.query_pairs().into_owned().collect()
+    };
+    assert!(qp(0)["q"].ends_with("starred = true"));
+    assert_eq!(qp(1)["orderBy"], "viewedByMeTime desc");
+    assert!(
+        qp(2)["q"].ends_with(r"name contains 'it\'s'"),
+        "SEC-005: search text is escaped: {}",
+        qp(2)["q"]
+    );
+}

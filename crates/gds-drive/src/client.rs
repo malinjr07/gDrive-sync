@@ -384,6 +384,16 @@ impl<T: TokenProvider> DriveClient<T> {
 
     /// All items matching a Drive query (every page).
     pub async fn query(&self, q: &str) -> Result<Vec<RemoteFile>, RemoteError> {
+        self.query_ordered(q, "folder,name", usize::MAX).await
+    }
+
+    /// Items matching a query in the given order, stopping after `limit` items.
+    pub async fn query_ordered(
+        &self,
+        q: &str,
+        order_by: &str,
+        limit: usize,
+    ) -> Result<Vec<RemoteFile>, RemoteError> {
         let mut out = Vec::new();
         let mut page: Option<String> = None;
         loop {
@@ -395,13 +405,18 @@ impl<T: TokenProvider> DriveClient<T> {
                     .append_pair("pageSize", "1000")
                     .append_pair("supportsAllDrives", "true")
                     .append_pair("includeItemsFromAllDrives", "true")
-                    .append_pair("orderBy", "folder,name");
+                    .append_pair("corpora", "allDrives")
+                    .append_pair("orderBy", order_by);
                 if let Some(p) = &page {
                     qp.append_pair("pageToken", p);
                 }
             }
             let list: FileList = self.get_json(u).await?;
             out.extend(list.files.into_iter().map(RemoteFile::from));
+            if out.len() >= limit {
+                out.truncate(limit);
+                return Ok(out);
+            }
             match list.next_page_token {
                 Some(t) if !t.is_empty() => page = Some(t),
                 _ => return Ok(out),
@@ -409,15 +424,93 @@ impl<T: TokenProvider> DriveClient<T> {
         }
     }
 
-    /// Folders for the folder picker: `parent` is `"root"`, `"shared"` (shared with me) or a folder ID.
+    /// Folders for the folder picker. `parent` is one of:
+    /// `"root"` (My Drive), `"shared"` (Shared with me), `"starred"`, `"recent"` (Suggested),
+    /// `"drives"` (Shared drives), `"computers"` (Drive for desktop backups) or a folder ID.
     pub async fn list_folders(&self, parent: &str) -> Result<Vec<RemoteFile>, RemoteError> {
-        let base = format!("mimeType = '{FOLDER_MIME}' and trashed = false and ");
-        let q = if parent == "shared" {
-            format!("{base}sharedWithMe = true")
-        } else {
-            format!("{base}{} in parents", escape_query(parent))
-        };
-        self.query(&q).await
+        let base = format!("mimeType = '{FOLDER_MIME}' and trashed = false");
+        match parent {
+            "shared" => self.query(&format!("{base} and sharedWithMe = true")).await,
+            "starred" => self.query(&format!("{base} and starred = true")).await,
+            "recent" => self.query_ordered(&base, "viewedByMeTime desc", 25).await,
+            "drives" => self.list_shared_drives().await,
+            "computers" => self.list_computers().await,
+            id => {
+                self.query(&format!("{base} and {} in parents", escape_query(id)))
+                    .await
+            }
+        }
+    }
+
+    /// Folders whose name contains `text` (the picker's search box).
+    pub async fn search_folders(&self, text: &str) -> Result<Vec<RemoteFile>, RemoteError> {
+        let q = format!(
+            "mimeType = '{FOLDER_MIME}' and trashed = false and name contains {}",
+            escape_query(text)
+        );
+        self.query_ordered(&q, "name", 100).await
+    }
+
+    /// Shared drives the user is a member of, shown as folders.
+    pub async fn list_shared_drives(&self) -> Result<Vec<RemoteFile>, RemoteError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct DriveCaps {
+            #[serde(default)]
+            can_add_children: bool,
+        }
+        #[derive(Deserialize)]
+        struct SharedDrive {
+            id: String,
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            capabilities: Option<DriveCaps>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct DriveList {
+            next_page_token: Option<String>,
+            #[serde(default)]
+            drives: Vec<SharedDrive>,
+        }
+        let mut out = Vec::new();
+        let mut page: Option<String> = None;
+        loop {
+            let mut u = self.url(&self.api, &["drives"])?;
+            {
+                let mut qp = u.query_pairs_mut();
+                qp.append_pair("pageSize", "100").append_pair(
+                    "fields",
+                    "nextPageToken,drives(id,name,capabilities(canAddChildren))",
+                );
+                if let Some(p) = &page {
+                    qp.append_pair("pageToken", p);
+                }
+            }
+            let list: DriveList = self.get_json(u).await?;
+            out.extend(list.drives.into_iter().map(|d| RemoteFile {
+                id: d.id,
+                name: d.name,
+                mime_type: FOLDER_MIME.to_string(),
+                owner: Some("Shared drive".into()),
+                can_add_children: d.capabilities.is_some_and(|c| c.can_add_children),
+                ..RemoteFile::default()
+            }));
+            match list.next_page_token {
+                Some(t) if !t.is_empty() => page = Some(t),
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    /// Top-level folders of computers backed up with Google Drive for desktop
+    /// (the "Computers" section). Drive's API has no direct listing for it; these
+    /// are the user's own folders that sit outside My Drive (they have no parent).
+    pub async fn list_computers(&self) -> Result<Vec<RemoteFile>, RemoteError> {
+        let q = format!("mimeType = '{FOLDER_MIME}' and trashed = false and 'me' in owners");
+        let all = self.query(&q).await?;
+        Ok(all.into_iter().filter(|f| f.parents.is_empty()).collect())
     }
 
     /// Current position of the changes feed.

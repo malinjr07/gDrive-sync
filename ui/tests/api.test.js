@@ -15,6 +15,7 @@ describe("IPC contract", () => {
     await api.getState();
     await api.addPair("fid", "/home/u/Work");
     await api.listDriveFolders("shared");
+    await api.searchDriveFolders("inv");
     await api.togglePair("p1");
     await api.removePair("p1");
     await api.saveSettings({ device_name: "pc", recovery_path: "/r", retention_days: 1, interval_secs: 30 });
@@ -28,6 +29,7 @@ describe("IPC contract", () => {
     expect(byName.add_pair).toMatchObject({ remoteId: "fid", localPath: "/home/u/Work" });
     expect(byName.list_drive_folders).toMatchObject({ parent: "shared" });
     expect(byName.save_settings).toMatchObject({ input: { device_name: "pc", retention_days: 1 } });
+    expect(byName.search_drive_folders).toMatchObject({ text: "inv" });
     expect(byName.get_activity).toMatchObject({ limit: 10 });
   });
 });

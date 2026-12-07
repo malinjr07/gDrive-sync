@@ -145,6 +145,8 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | NET-011 | Download streams to disk and the written bytes match | http | client.rs |
 | NET-012 | Drive API error bodies are parsed into status, reason and message | http | client.rs |
 | NET-013 | Folder picker queries: `'<id>' in parents` for My Drive, `sharedWithMe = true` for shared folders, folders only, not trashed | http | client.rs |
+| NET-017 | Folder picker lists Shared drives (with edit rights) and Computers (own folders outside My Drive); listings use `corpora=allDrives` so shared-drive folders sync | http | client.rs |
+| NET-018 | Starred, Suggested (recently viewed) and name search queries; search text is escaped | http | client.rs |
 | NET-014 | Request timeouts are set; a stalled server makes the call fail instead of hanging forever | http | client.rs |
 | NET-015 | Offline start: no network → pairs show "waiting", nothing is deleted, sync resumes when online | manual | checklist |
 | NET-016 | Laptop sleep and resume during a sync | manual | checklist |
@@ -213,6 +215,7 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | UI-002 | Folder list shows name, owner, local path, status badge, last sync summary and error text | ui | ui.test.js |
 | UI-003 | View-only Drive folders are greyed out and cannot be picked | ui | ui.test.js |
 | UI-004 | Add-folder flow sends the chosen Drive folder ID and the picked local path | ui | ui.test.js |
+| UI-012 | Add-folder dialog works like Drive's Move dialog: current-location breadcrumb, Suggested / Starred / All locations tabs, My Drive / Shared drives / Computers / Shared with me, search, open on double-click, select the folder being viewed | ui | ui.test.js |
 | UI-005 | Settings form sends all values; server-side errors are shown next to the form | ui | ui.test.js |
 | UI-006 | Activity table shows time, folder, action, file and device | ui | ui.test.js |
 | UI-007 | Devices tab marks this computer | ui | ui.test.js |

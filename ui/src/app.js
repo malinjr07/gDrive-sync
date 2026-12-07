@@ -56,12 +56,35 @@ function field(labelText, input, hint) {
   return el("div", { class: "field" }, el("label", {}, el("span", { class: "label", text: labelText }), input), hint ? el("p", { class: "hint", text: hint }) : null);
 }
 
+// Small inline icons (Material-style paths), built as DOM nodes so no HTML is parsed.
+const ICONS = {
+  folder: "M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z",
+  drive: "M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-7 3 5 8H7l5-8zm-5 10h10v2H7v-2z",
+  drives: "M4 5h16v4H4V5zm0 6h16v8H4v-8zm3 2v4h2v-4H7zm4 0v4h6v-4h-6z",
+  computer: "M20 18c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2H4c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2H0v2h24v-2h-4zM4 6h16v10H4V6z",
+  people: "M16 11c1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3 1.34 3 3 3zm-8 0c1.66 0 3-1.34 3-3S9.66 5 8 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5C15 14.17 10.33 13 8 13zm8 0c-.29 0-.62.02-.97.05C16.19 13.89 17 15.02 17 16.5V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z",
+  places: "M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z",
+  search: "M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z",
+};
+
+function icon(name) {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", `ico ico-${name}`);
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(NS, "path");
+  path.setAttribute("d", ICONS[name] || ICONS.folder);
+  svg.append(path);
+  return svg;
+}
+
 export function createApp(root, api, { pollMs = 5000 } = {}) {
   let state = null;
   let settingsLoaded = false;
   let loggingIn = false;
   let timer = null;
-  const add = { source: "root", stack: [], chosen: null, step: 1 };
+  const add = { source: "all", stack: [], chosen: null, step: 1 };
 
   // ---------- static layout ----------
   const account = el("span", { id: "account", class: "muted" });
@@ -156,24 +179,42 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
 
   const appBox = el("div", { id: "app", hidden: true }, tablist, foldersTab, devicesTab, activityTab, settingsTab);
 
-  // ---------- add-folder dialog ----------
-  const linkInput = el("input", { id: "link-input", "aria-label": "Google Drive folder link", placeholder: "https://drive.google.com/drive/folders/…" });
-  const linkBox = el("div", { id: "link-box", class: "inline", hidden: true }, linkInput, el("button", { id: "link-go", class: "btn", onclick: resolveLink }, "Find"));
-  const crumbs = el("div", { id: "crumbs", class: "crumbs" });
-  const remoteList = el("ul", { id: "remote-list", class: "list", role: "listbox", "aria-label": "Drive folders" });
-  const sourceButtons = [
-    ["root", "My Drive"],
-    ["shared", "Shared with me"],
-    ["link", "Paste a link"],
-  ].map(([src, label]) => el("button", { class: "tab", "data-source": src, "aria-pressed": src === "root" ? "true" : "false", onclick: () => setSource(src) }, label));
+  // ---------- add-folder dialog (styled after Google Drive's "Move" dialog) ----------
+  const PLACES = [
+    { id: "root", name: "My Drive", icon: "drive", can_edit: true },
+    { id: "drives", name: "Shared drives", icon: "drives", place: true },
+    { id: "computers", name: "Computers", icon: "computer", place: true },
+    { id: "shared", name: "Shared with me", icon: "people", place: true },
+  ];
+  const TAB_DEFS = [
+    ["suggested", "Suggested"],
+    ["starred", "Starred"],
+    ["all", "All locations"],
+  ];
+  const locationChip = el("div", { id: "current-location", class: "loc-chip", "aria-live": "polite" });
+  const sourceButtons = TAB_DEFS.map(([src, label]) =>
+    el("button", { class: "dtab", "data-source": src, "aria-pressed": "false", onclick: () => setSource(src) }, label),
+  );
+  const searchInput = el("input", {
+    id: "folder-search",
+    type: "search",
+    "aria-label": "Search folders or paste a Drive folder link",
+    placeholder: "Search folders, or paste a Drive folder link",
+  });
+  const searchBox = el("div", { id: "folder-search-box", class: "search-row", hidden: true }, icon("search"), searchInput);
+  const searchToggle = el(
+    "button",
+    { id: "folder-search-toggle", class: "icon-btn", "aria-label": "Search folders", title: "Search", onclick: toggleSearch },
+    icon("search"),
+  );
+  const remoteList = el("ul", { id: "remote-list", class: "flist", role: "listbox", "aria-label": "Drive folders" });
   const stepRemote = el(
     "div",
     { id: "step-remote" },
-    el("nav", { class: "tabs small", "aria-label": "Where to look" }, sourceButtons),
-    linkBox,
-    crumbs,
+    el("div", { class: "loc-row" }, el("span", { class: "muted", text: "Current location:" }), locationChip),
+    el("div", { class: "dtabs" }, el("nav", { class: "dtab-list", "aria-label": "Where to look" }, sourceButtons), searchToggle),
+    searchBox,
     remoteList,
-    el("p", { class: "hint", text: "Only folders you can edit can be mirrored both ways. View-only folders are greyed out. Double-click a folder to open it." }),
   );
   const chosenRemote = el("b", { id: "chosen-remote" });
   const localPath = el("input", { id: "local-path", placeholder: "/home/you/Drive/Work" });
@@ -181,24 +222,31 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     "div",
     { id: "step-local", hidden: true },
     el("p", {}, "Drive folder: ", chosenRemote),
-    el("div", { class: "field" }, el("label", {}, el("span", { class: "label", text: "Local folder" }), localPath), el("button", { id: "pick-local", class: "btn", onclick: pickLocal }, "Browse…")),
+    el(
+      "div",
+      { class: "field" },
+      el("label", {}, el("span", { class: "label", text: "Local folder on this computer" }), localPath),
+      el("button", { id: "pick-local", class: "btn", onclick: pickLocal }, "Browse…"),
+    ),
     el("p", { class: "hint", text: "Pick an empty folder, or one that already holds a copy of these files. Existing files are merged, never deleted." }),
   );
   const addError = el("p", { id: "add-error", class: "err", role: "alert" });
-  const addTitle = el("h2", { id: "add-title", text: "Choose a Google Drive folder" });
-  const addBack = el("button", { id: "add-back", class: "btn", hidden: true, onclick: () => { add.step = 1; showStep(); } }, "Back");
-  const addNext = el("button", { id: "add-next", class: "btn primary", disabled: true, onclick: addNextClick }, "Next");
+  const addHint = el("span", { id: "add-hint", class: "hint" });
+  const addTitle = el("h2", { id: "add-title", class: "dlg-title", text: "Choose a Google Drive folder" });
+  const addBack = el("button", { id: "add-back", class: "btn text", hidden: true, onclick: () => { add.step = 1; showStep(); } }, "Back");
+  const addCancel = el("button", { id: "add-cancel", class: "btn text", onclick: closeAdd }, "Cancel");
+  const addNext = el("button", { id: "add-next", class: "btn pill", disabled: true, onclick: addNextClick }, "Next");
   const addDialog = el(
     "div",
     { id: "add-dialog", class: "modal", role: "dialog", "aria-modal": "true", "aria-labelledby": "add-title", hidden: true },
     el(
       "div",
-      { class: "dlg" },
+      { class: "dlg drive-dlg" },
       addTitle,
       stepRemote,
       stepLocal,
       addError,
-      el("div", { class: "row-between" }, el("button", { id: "add-cancel", class: "btn", onclick: closeAdd }, "Cancel"), el("div", { class: "inline" }, addBack, addNext)),
+      el("div", { class: "dlg-foot" }, addHint, el("div", { class: "inline" }, addBack, addCancel, addNext)),
     ),
   );
 
@@ -399,80 +447,157 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
 
   // ----- add-folder flow -----
   function openAdd() {
-    Object.assign(add, { source: "root", stack: [], chosen: null, step: 1 });
+    Object.assign(add, { source: "all", stack: [], chosen: null, step: 1 });
     addError.textContent = "";
     localPath.value = "";
+    searchInput.value = "";
+    searchBox.hidden = true;
     addDialog.hidden = false;
     showStep();
-    setSource("root");
+    setSource("all");
   }
 
   function closeAdd() {
     addDialog.hidden = true;
   }
 
+  /** The folder that "Next" would pick: the selected row, or the folder being viewed. */
+  function target() {
+    if (add.chosen) return add.chosen;
+    const cur = add.stack[add.stack.length - 1];
+    return cur && !cur.place && cur.id && cur.can_edit ? cur : null;
+  }
+
   function showStep() {
     stepRemote.hidden = add.step !== 1;
     stepLocal.hidden = add.step !== 2;
     addBack.hidden = add.step !== 2;
-    addTitle.textContent = add.step === 1 ? "Choose a Google Drive folder" : "Choose where to keep it on this computer";
-    addNext.textContent = add.step === 1 ? "Next" : "Start mirroring";
-    addNext.disabled = add.step === 1 && !add.chosen;
+    const t = target();
+    addTitle.textContent = add.step === 1 ? "Choose a Google Drive folder" : `Mirror “${t ? t.name : ""}” to this computer`;
+    addNext.textContent = add.step === 1 ? (t ? `Select “${t.name}”` : "Select") : "Start mirroring";
+    addNext.disabled = add.step === 1 && !t;
+    addHint.textContent = add.step === 1 ? "Click to select · double-click to open" : "";
+  }
+
+  function renderLocation() {
+    if (add.source !== "all" || add.stack.length === 0) {
+      const label = add.source === "search" ? "Search results" : add.source === "starred" ? "Starred" : add.source === "suggested" ? "Suggested" : "All locations";
+      locationChip.replaceChildren(icon("folder"), el("span", { text: label }));
+      return;
+    }
+    const kids = [];
+    add.stack.forEach((c, i) => {
+      if (i) kids.push(el("span", { class: "crumb-sep", text: "›" }));
+      if (i === add.stack.length - 1) {
+        kids.push(el("span", { class: "crumb-cur", text: c.name }));
+      } else {
+        kids.push(
+          el("button", {
+            class: "crumb",
+            text: c.name,
+            onclick: () => {
+              add.stack = add.stack.slice(0, i + 1);
+              add.chosen = null;
+              showStep();
+              renderList();
+            },
+          }),
+        );
+      }
+    });
+    locationChip.replaceChildren(icon(add.stack.length > 1 ? "folder" : "places"), ...kids);
   }
 
   async function setSource(src) {
     add.source = src;
-    add.stack = [];
     add.chosen = null;
+    add.stack = src === "all" ? [{ id: null, name: "All locations", place: true }] : [];
     for (const b of sourceButtons) b.setAttribute("aria-pressed", b.dataset.source === src ? "true" : "false");
-    linkBox.hidden = src !== "link";
-    remoteList.replaceChildren();
-    crumbs.replaceChildren();
     showStep();
-    if (src !== "link") await openRemote(src, src === "root" ? "My Drive" : "Shared with me");
+    await renderList();
   }
 
-  async function openRemote(id, name) {
-    add.stack.push({ id, name });
-    await renderRemote();
+  /** Opens a folder or a place (My Drive, Shared drives, Computers, Shared with me). */
+  async function openFolder(f) {
+    if (add.source !== "all") {
+      add.source = "all";
+      add.stack = [{ id: null, name: "All locations", place: true }];
+      for (const b of sourceButtons) b.setAttribute("aria-pressed", b.dataset.source === "all" ? "true" : "false");
+    }
+    add.stack.push({ id: f.id, name: f.name, can_edit: f.can_edit, place: !!f.place });
+    add.chosen = null;
+    showStep();
+    await renderList();
   }
 
-  async function renderRemote() {
+  async function renderList() {
+    renderLocation();
     const cur = add.stack[add.stack.length - 1];
-    crumbs.replaceChildren(
-      ...add.stack.flatMap((c, i) => {
-        const sep = i ? [" / "] : [];
-        if (i === add.stack.length - 1) return [...sep, c.name];
-        return [
-          ...sep,
-          el("a", {
-            href: "#",
-            text: c.name,
-            onclick: (ev) => {
-              ev.preventDefault();
-              add.stack = add.stack.slice(0, i + 1);
-              add.chosen = null;
-              showStep();
-              renderRemote();
-            },
-          }),
-        ];
-      }),
-    );
+    if (add.source === "all" && cur && cur.id === null) {
+      remoteList.replaceChildren(...PLACES.map(placeItem));
+      return;
+    }
+    const query = add.source === "suggested" ? "recent" : add.source === "starred" ? "starred" : cur.id;
     remoteList.replaceChildren(el("li", { class: "empty", text: "Loading…" }));
     let folders;
     try {
-      folders = await api.listDriveFolders(cur.id);
+      folders = await api.listDriveFolders(query);
     } catch (e) {
       remoteList.replaceChildren(el("li", { class: "empty", text: message(e) }));
       return;
     }
-    remoteList.replaceChildren(...(folders.length ? [] : [el("li", { class: "empty", text: "No folders here." })]), ...folders.map(folderItem));
+    showFolders(folders, cur && cur.id === "computers" ? "computer" : cur && cur.id === "drives" ? "drives" : "folder");
   }
 
-  function folderItem(f) {
-    const meta = [f.can_edit ? "" : "view only", f.owner && f.owner !== "me" ? f.owner : ""].filter(Boolean).join(" · ");
-    const li = el("li", { role: "option", tabindex: "0", "data-folder": f.id, "aria-disabled": f.can_edit ? "false" : "true", "aria-selected": "false", class: f.can_edit ? "" : "disabled" }, el("span", { text: f.name }), el("span", { class: "meta", text: meta }));
+  function showFolders(folders, kind) {
+    const empty = {
+      drives: "You are not a member of any shared drive.",
+      computer: "No computers are backed up to this Google account.",
+    }[kind] || "No folders here.";
+    remoteList.replaceChildren(...(folders.length ? folders.map((f) => folderItem(f, kind)) : [el("li", { class: "empty", text: empty })]));
+  }
+
+  function placeItem(p) {
+    const li = el(
+      "li",
+      { role: "option", tabindex: "0", "data-folder": p.id, "data-place": "true", "aria-selected": "false" },
+      icon(p.icon),
+      el("span", { class: "fname", text: p.name }),
+      el("span", { class: "chev", "aria-hidden": "true", text: "›" }),
+    );
+    const go = () => openFolder(p);
+    li.addEventListener("click", go);
+    li.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        go();
+      }
+    });
+    return li;
+  }
+
+  function folderItem(f, kind = "folder") {
+    const meta = [f.can_edit ? "" : "View only", f.owner && f.owner !== "me" ? f.owner : ""].filter(Boolean).join(" · ");
+    const open = el(
+      "button",
+      { class: "icon-btn open-btn", "aria-label": `Open ${f.name}`, title: "Open", onclick: (ev) => { ev.stopPropagation(); openFolder(f); } },
+      el("span", { "aria-hidden": "true", text: "›" }),
+    );
+    const li = el(
+      "li",
+      {
+        role: "option",
+        tabindex: "0",
+        "data-folder": f.id,
+        "aria-disabled": f.can_edit ? "false" : "true",
+        "aria-selected": "false",
+        class: f.can_edit ? "" : "disabled",
+      },
+      icon(kind),
+      el("span", { class: "fname", text: f.name }),
+      el("span", { class: "meta", text: meta }),
+      open,
+    );
     const select = () => {
       if (!f.can_edit) return;
       for (const x of remoteList.querySelectorAll("li")) {
@@ -485,30 +610,60 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
       showStep();
     };
     li.addEventListener("click", select);
+    li.addEventListener("dblclick", () => openFolder(f));
     li.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        openFolder(f);
+      } else if (ev.key === " ") {
         ev.preventDefault();
         select();
       }
     });
-    li.addEventListener("dblclick", () => {
-      add.chosen = null;
-      showStep();
-      openRemote(f.id, f.name);
-    });
     return li;
   }
 
-  async function resolveLink() {
+  function toggleSearch() {
+    searchBox.hidden = !searchBox.hidden;
+    if (!searchBox.hidden) searchInput.focus();
+  }
+
+  searchInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      runSearch();
+    } else if (ev.key === "Escape") {
+      searchBox.hidden = true;
+    }
+  });
+
+  async function runSearch() {
+    const text = searchInput.value.trim();
     addError.textContent = "";
+    if (!text) return;
+    add.chosen = null;
+    showStep();
+    if (/drive\.google\.com|\/folders\//.test(text)) {
+      try {
+        const f = await api.resolveDriveFolder(text);
+        add.source = "search";
+        renderLocation();
+        showFolders(f ? [f] : [], "folder");
+        if (f && !f.can_edit) addError.textContent = "You only have view access to this folder.";
+        else remoteList.querySelector("li[data-folder]")?.click();
+      } catch (e) {
+        addError.textContent = message(e);
+      }
+      return;
+    }
+    add.source = "search";
+    for (const b of sourceButtons) b.setAttribute("aria-pressed", "false");
+    renderLocation();
+    remoteList.replaceChildren(el("li", { class: "empty", text: "Searching…" }));
     try {
-      const f = await api.resolveDriveFolder(linkInput.value);
-      if (!f) throw new Error("Folder not found.");
-      remoteList.replaceChildren(folderItem(f));
-      if (!f.can_edit) addError.textContent = "You only have view access to this folder.";
-      else remoteList.querySelector("li").click();
+      showFolders(await api.searchDriveFolders(text), "folder");
     } catch (e) {
-      addError.textContent = message(e);
+      remoteList.replaceChildren(el("li", { class: "empty", text: message(e) }));
     }
   }
 
@@ -524,9 +679,11 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   async function addNextClick() {
     addError.textContent = "";
     if (add.step === 1) {
-      if (!add.chosen) return;
+      const t = target();
+      if (!t) return;
+      add.chosen = t;
       add.step = 2;
-      chosenRemote.textContent = add.chosen.name;
+      chosenRemote.textContent = t.name;
       showStep();
       return;
     }
