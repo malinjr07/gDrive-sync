@@ -144,37 +144,84 @@ pub fn check_client(client_id: &str, client_secret: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Reads `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` from process env or a `.env` file.
-pub fn load_env_creds(env_path: &Path) -> Option<(String, String)> {
-    let from_dotenv = fs::read_to_string(env_path).ok().map(|raw| {
-        let mut id = None;
-        let mut secret = None;
-        for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=') {
-                let val = v.trim().trim_matches('"').trim_matches('\'').trim();
-                match k.trim() {
-                    "GOOGLE_CLIENT_ID" => id = Some(val.to_string()),
-                    "GOOGLE_CLIENT_SECRET" => secret = Some(val.to_string()),
-                    _ => {}
-                }
+/// Reads `KEY=value` pairs from a `.env` file (comments and blank lines skipped,
+/// surrounding quotes removed). A missing file gives an empty list.
+#[must_use]
+pub fn parse_dotenv(raw: &str) -> Vec<(String, String)> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.strip_prefix("export ").unwrap_or(l).split_once('='))
+        .map(|(k, v)| {
+            let v = v.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|x| x.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
+                .unwrap_or(v);
+            (k.trim().to_string(), v.trim().to_string())
+        })
+        .collect()
+}
+
+/// Finds the Google OAuth client the app signs in with, so users never type it.
+///
+/// Order (first valid pair wins):
+/// 1. `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` in the process environment;
+/// 2. the same keys in the first `.env` file found in `dotenv_files`;
+/// 3. the values embedded at build time from the repository's `.env` (see `build.rs`);
+/// 4. a client saved in the app's settings by an older version.
+///
+/// Invalid values (wrong shape, empty) are skipped (CRED-001..004).
+pub fn resolve_creds(
+    env: impl Fn(&str) -> Option<String>,
+    dotenv_files: &[PathBuf],
+    embedded: (Option<&str>, Option<&str>),
+    saved: (&str, &str),
+) -> Option<(String, String)> {
+    let valid = |id: &str, secret: &str| {
+        check_client(id, secret)
+            .ok()
+            .map(|()| (id.trim().to_string(), secret.trim().to_string()))
+    };
+    if let (Some(id), Some(secret)) = (env("GOOGLE_CLIENT_ID"), env("GOOGLE_CLIENT_SECRET")) {
+        if let Some(c) = valid(&id, &secret) {
+            return Some(c);
+        }
+    }
+    for f in dotenv_files {
+        let Ok(raw) = fs::read_to_string(f) else { continue };
+        let pairs = parse_dotenv(&raw);
+        let get = |k: &str| pairs.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        if let (Some(id), Some(secret)) = (get("GOOGLE_CLIENT_ID"), get("GOOGLE_CLIENT_SECRET")) {
+            if let Some(c) = valid(&id, &secret) {
+                return Some(c);
             }
         }
-        (id, secret)
-    });
-    let id = std::env::var("GOOGLE_CLIENT_ID")
+    }
+    if let (Some(id), Some(secret)) = embedded {
+        if let Some(c) = valid(id, secret) {
+            return Some(c);
+        }
+    }
+    valid(saved.0, saved.1)
+}
+
+/// `.env` locations checked at run time: the working folder and its two parents
+/// (covers `npm run tauri dev`, which runs from `src-tauri`), and the executable's folder.
+#[must_use]
+pub fn dotenv_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        out.extend(cwd.ancestors().take(3).map(|d| d.join(".env")));
+    }
+    if let Some(dir) = std::env::current_exe()
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| from_dotenv.as_ref().and_then(|(i, _)| i.clone()))?;
-    let secret = std::env::var("GOOGLE_CLIENT_SECRET")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| from_dotenv.and_then(|(_, s)| s))?;
-    check_client(&id, &secret).ok()?;
-    Some((id.trim().to_string(), secret.trim().to_string()))
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
+        out.push(dir.join(".env"));
+    }
+    out
 }
 
 #[cfg(test)]

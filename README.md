@@ -26,8 +26,8 @@ Planned: recursive **ownership transfer** of a whole folder tree (phase 2), then
 
 ## Google setup (about ten minutes, once)
 
-GD Sync signs in with **your own** Google Cloud OAuth client, so your files travel only between your
-computer and Google.
+GD Sync signs in with **your own** Google Cloud OAuth client (set once by whoever builds the app), so
+files travel only between each computer and Google.
 
 1. Open <https://console.cloud.google.com/>, create a project, and enable the **Google Drive API**.
 2. **OAuth consent screen**: choose *External*, fill in the app name and your email, add the scope
@@ -35,7 +35,12 @@ computer and Google.
    expire after 7 days (an unverified app shows a warning screen and allows up to 100 users, which is
    fine for personal use).
 3. **Credentials → Create credentials → OAuth client ID → Desktop app.** Copy the client ID and secret.
-4. Start GD Sync, paste them, and sign in. Your browser opens Google's sign-in page.
+4. Copy `.env.example` to `.env` in the project folder and fill in `GOOGLE_CLIENT_ID` and
+   `GOOGLE_CLIENT_SECRET`. They are built into the app, so users only ever see **Sign in with Google**.
+   (`.env` is git-ignored. Desktop OAuth client secrets are not treated as confidential by Google.)
+   You can also override them at run time with environment variables of the same names.
+5. Start GD Sync and click **Sign in with Google**. Your browser opens Google's sign-in page; when you
+   finish, the app moves straight to your folders.
 
 ## Development
 

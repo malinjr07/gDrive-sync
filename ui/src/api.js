@@ -4,7 +4,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 export const getState = () => invoke("get_state");
-export const setClient = (clientId, clientSecret) => invoke("set_client", { clientId, clientSecret });
 export const login = () => invoke("login");
 export const logout = () => invoke("logout");
 export const listDriveFolders = (parent) => invoke("list_drive_folders", { parent });

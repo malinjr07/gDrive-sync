@@ -21,7 +21,6 @@ function baseState(over = {}) {
 function fakeApi(state) {
   return {
     getState: vi.fn(async () => state()),
-    setClient: vi.fn(async () => {}),
     login: vi.fn(async () => {}),
     logout: vi.fn(async () => {}),
     listDriveFolders: vi.fn(async () => []),
@@ -63,38 +62,47 @@ const type = (sel, value) => {
   el.dispatchEvent(new Event("input", { bubbles: true }));
 };
 
-describe("UI-001 first run flow", () => {
-  it("shows setup, then sign-in, then the main app", async () => {
-    let s = baseState({ has_client: false, signed_in: false });
+describe("UI-001 sign-in flow", () => {
+  it("shows only 'Sign in with Google' and moves to the main screens after sign-in", async () => {
+    let s = baseState({ signed_in: false });
     const api = fakeApi(() => s);
+    api.login.mockImplementation(async () => {
+      s = baseState(); // Rust returns once Google's redirect has been handled
+    });
     app = createApp(root, api, { pollMs: 0 });
     await app.refresh();
-    expect(visible("#setup")).toBe(true);
-    expect(visible("#app")).toBe(false);
-
-    type("#client-id", " 123-abc.apps.googleusercontent.com ");
-    type("#client-secret", "sec");
-    s = baseState({ signed_in: false });
-    await click("#save-client");
-    expect(api.setClient).toHaveBeenCalledWith("123-abc.apps.googleusercontent.com", "sec");
-    expect(visible("#setup")).toBe(false);
     expect(visible("#signin")).toBe(true);
+    expect(visible("#app")).toBe(false);
+    expect(root.querySelector("#client-id")).toBeNull(); // no credentials form, ever
+    expect($("#login").disabled).toBe(false);
+    expect(visible("#no-client")).toBe(false);
 
     await click("#login");
-    expect(api.login).toHaveBeenCalled();
-    s = baseState();
-    await app.refresh();
+    expect(api.login).toHaveBeenCalledTimes(1);
+    expect(visible("#signin")).toBe(false);
     expect(visible("#app")).toBe(true);
     expect($("#account").textContent).toContain("me@gmail.com");
   });
 
-  it("shows the error when credentials are rejected", async () => {
-    const api = fakeApi(() => baseState({ has_client: false, signed_in: false }));
-    api.setClient.mockRejectedValueOnce(new Error("Client ID should end with .apps.googleusercontent.com"));
+  it("shows the sign-in error and stays on the sign-in screen", async () => {
+    const api = fakeApi(() => baseState({ signed_in: false }));
+    api.login.mockRejectedValueOnce(new Error("Google sign-in was cancelled or refused (access_denied)."));
     app = createApp(root, api, { pollMs: 0 });
     await app.refresh();
-    await click("#save-client");
-    expect($("#setup-error").textContent).toContain("apps.googleusercontent.com");
+    await click("#login");
+    expect($("#login-msg").textContent).toContain("cancelled");
+    expect(visible("#signin")).toBe(true);
+    expect($("#login").disabled).toBe(false);
+  });
+
+  it("explains a build without an OAuth client instead of asking for keys", async () => {
+    const api = fakeApi(() => baseState({ has_client: false, signed_in: false }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect(visible("#no-client")).toBe(true);
+    expect($("#no-client").textContent).toContain(".env");
+    expect($("#login").disabled).toBe(true);
+    expect(root.querySelector("input#client-id")).toBeNull();
   });
 });
 

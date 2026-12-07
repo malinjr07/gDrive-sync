@@ -2,7 +2,7 @@
 // in a sandboxed iframe, before it reaches Rust. Unknown app commands are dropped.
 // (Plugin permissions are enforced separately by capabilities/default.json.)
 const ALLOWED = new Set([
-  "get_state", "set_client", "login", "logout", "list_drive_folders", "resolve_drive_folder",
+  "get_state", "login", "logout", "list_drive_folders", "resolve_drive_folder",
   "pick_folder", "add_pair", "toggle_pair", "remove_pair", "sync_now", "save_settings",
   "set_autostart", "get_activity", "open_path", "quit",
 ]);

@@ -36,17 +36,27 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = app.path().app_data_dir()?;
     gds_core::fsutil::create_private_dir(&data_dir)?;
     init_logging(&data_dir);
-    let mut cfg = Config::load_or_init(&data_dir, &host_name())?;
-    if cfg.client_id.is_empty() {
-        if let Some((id, secret)) = service::load_env_creds(std::path::Path::new(".env")) {
-            cfg.client_id = id;
-            cfg.client_secret = secret;
-        }
+    let cfg = Config::load_or_init(&data_dir, &host_name())?;
+    let embedded = (
+        option_env!("GDS_EMBEDDED_CLIENT_ID").filter(|s| !s.is_empty()),
+        option_env!("GDS_EMBEDDED_CLIENT_SECRET").filter(|s| !s.is_empty()),
+    );
+    let (client_id, client_secret) = service::resolve_creds(
+        |k| std::env::var(k).ok(),
+        &service::dotenv_candidates(),
+        embedded,
+        (cfg.client_id.as_str(), cfg.client_secret.as_str()),
+    )
+    .unwrap_or_default();
+    if client_id.is_empty() {
+        tracing::warn!(
+            "no Google OAuth client configured; set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env"
+        );
     }
     let auth = Arc::new(Auth::new(
         ClientCreds {
-            client_id: cfg.client_id.clone(),
-            client_secret: cfg.client_secret.clone(),
+            client_id: client_id.clone(),
+            client_secret,
         },
         default_store(&data_dir),
     ));
@@ -67,6 +77,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         auth,
         drive,
         runner: Arc::clone(&runner),
+        has_client: !client_id.is_empty(),
     });
     tauri::async_runtime::spawn(runner.run_forever());
     tray::create(app.handle())?;
@@ -98,7 +109,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
-            commands::set_client,
             commands::login,
             commands::logout,
             commands::list_drive_folders,

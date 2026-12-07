@@ -196,11 +196,20 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | SEC-024 | Single instance: a second launch focuses the first, so two engines never sync the same folder at once | CWE-362 race | manual | checklist |
 | SEC-025 | Threat model document exists and is reviewed per release | TCASVS V1 | manual | `docs/threat-model.md` |
 
+## 8b. OAuth client configuration (no setup screen)
+
+| ID | Test | Type | Where |
+|---|---|---|---|
+| CRED-001 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` in the process environment take priority | unit | `src-tauri/tests/service.rs` |
+| CRED-002 | `.env` parsing: comments, blank lines, `export`, quotes, Windows line endings; the first existing file is used | unit | service.rs |
+| CRED-003 | Values embedded at build time from the repo `.env`, then a client saved by an older version, are used as fallbacks | unit | service.rs |
+| CRED-004 | Invalid or empty values are skipped, never used | unit | service.rs |
+
 ## 9. User interface (ISO 25010: interaction capability; WCAG 2.2 AA)
 
 | ID | Test | Type | Where |
 |---|---|---|---|
-| UI-001 | First run shows the credentials setup; after saving it shows sign-in; after sign-in shows the main tabs | ui | `ui/tests/ui.test.js` |
+| UI-001 | First run shows only "Sign in with Google" (never a credentials form); sign-in opens the system browser and, once Google redirects back, the main tabs appear; sign-in errors stay on that screen; a build without an OAuth client explains how to add one | ui | `ui/tests/ui.test.js` |
 | UI-002 | Folder list shows name, owner, local path, status badge, last sync summary and error text | ui | ui.test.js |
 | UI-003 | View-only Drive folders are greyed out and cannot be picked | ui | ui.test.js |
 | UI-004 | Add-folder flow sends the chosen Drive folder ID and the picked local path | ui | ui.test.js |

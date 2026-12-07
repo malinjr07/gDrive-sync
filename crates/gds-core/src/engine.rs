@@ -53,6 +53,8 @@ pub enum Action {
     Warn,
     /// Old recovery folders were removed.
     Cleanup,
+    /// The user signed in to Google.
+    Signin,
 }
 
 /// One line of the activity log.

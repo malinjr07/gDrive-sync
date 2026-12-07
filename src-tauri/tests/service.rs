@@ -173,3 +173,82 @@ async fn sec_009_open_path_only_known_folders() {
         assert!(check_open_path(&cfg, &bad).is_err(), "{}", bad.display());
     }
 }
+
+// ---------- CRED-001..004: the OAuth client comes from the environment, never from a form ----------
+
+mod creds {
+    use std::collections::HashMap;
+    use std::fs;
+
+    use gd_sync_lib::service::{parse_dotenv, resolve_creds};
+
+    const ID: &str = "123-abc.apps.googleusercontent.com";
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |k| m.get(k).cloned()
+    }
+
+    #[test]
+    fn cred_001_process_environment_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join(".env");
+        fs::write(
+            &f,
+            "GOOGLE_CLIENT_ID=999-zzz.apps.googleusercontent.com\nGOOGLE_CLIENT_SECRET=file",
+        )
+        .unwrap();
+        let got = resolve_creds(
+            env_of(&[("GOOGLE_CLIENT_ID", ID), ("GOOGLE_CLIENT_SECRET", "env")]),
+            &[f],
+            (None, None),
+            ("", ""),
+        );
+        assert_eq!(got, Some((ID.to_string(), "env".to_string())));
+    }
+
+    #[test]
+    fn cred_002_dotenv_file_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope/.env");
+        let f = dir.path().join(".env");
+        fs::write(
+            &f,
+            format!("# comment\r\n\r\nexport GOOGLE_CLIENT_ID=\"{ID}\"\r\nGOOGLE_CLIENT_SECRET = 'sec ret' \r\nOTHER=x\r\n"),
+        )
+        .unwrap();
+        let got = resolve_creds(env_of(&[]), &[missing, f], (None, None), ("", ""));
+        assert_eq!(got, Some((ID.to_string(), "sec ret".to_string())));
+        assert_eq!(parse_dotenv("A=1\n#B=2\nC = \"x=y\"").len(), 2);
+    }
+
+    #[test]
+    fn cred_003_build_time_values_then_saved_config() {
+        let got = resolve_creds(env_of(&[]), &[], (Some(ID), Some("embedded")), ("", ""));
+        assert_eq!(got.unwrap().1, "embedded");
+        let got = resolve_creds(env_of(&[]), &[], (None, None), (ID, "saved"));
+        assert_eq!(got.unwrap().1, "saved");
+        assert_eq!(resolve_creds(env_of(&[]), &[], (None, None), ("", "")), None);
+    }
+
+    #[test]
+    fn cred_004_invalid_values_are_skipped() {
+        let got = resolve_creds(
+            env_of(&[
+                ("GOOGLE_CLIENT_ID", "not-a-client-id"),
+                ("GOOGLE_CLIENT_SECRET", "x"),
+            ]),
+            &[],
+            (Some(ID), Some("")),
+            (ID, "saved"),
+        );
+        assert_eq!(
+            got,
+            Some((ID.to_string(), "saved".to_string())),
+            "bad env and empty embedded secret are ignored"
+        );
+    }
+}

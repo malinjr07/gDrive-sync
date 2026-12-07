@@ -13,7 +13,6 @@ describe("IPC contract", () => {
       return cmd === "get_state" ? { ok: true } : null;
     });
     await api.getState();
-    await api.setClient("id", "secret");
     await api.addPair("fid", "/home/u/Work");
     await api.listDriveFolders("shared");
     await api.togglePair("p1");
@@ -23,9 +22,9 @@ describe("IPC contract", () => {
     await api.getActivity(10);
     const byName = Object.fromEntries(calls.map(([c, a]) => [c, a]));
     expect(Object.keys(byName)).toEqual(
-      expect.arrayContaining(["get_state", "set_client", "add_pair", "list_drive_folders", "toggle_pair", "remove_pair", "save_settings", "open_path", "get_activity"]),
+      expect.arrayContaining(["get_state", "add_pair", "list_drive_folders", "toggle_pair", "remove_pair", "save_settings", "open_path", "get_activity"]),
     );
-    expect(byName.set_client).toMatchObject({ clientId: "id", clientSecret: "secret" });
+    expect(byName.set_client).toBeUndefined();
     expect(byName.add_pair).toMatchObject({ remoteId: "fid", localPath: "/home/u/Work" });
     expect(byName.list_drive_folders).toMatchObject({ parent: "shared" });
     expect(byName.save_settings).toMatchObject({ input: { device_name: "pc", retention_days: 1 } });

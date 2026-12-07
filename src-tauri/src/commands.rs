@@ -13,10 +13,9 @@ use gds_core::names::Os;
 use gds_core::remote::{Remote, RemoteFile};
 use gds_drive::client::DriveClient;
 use gds_drive::links::parse_folder_link;
-use gds_drive::oauth::ClientCreds;
 use gds_drive::Auth;
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter as _, State};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt as _;
 use tauri_plugin_opener::OpenerExt as _;
@@ -36,6 +35,8 @@ pub struct AppState {
     pub drive: DriveClient<Auth>,
     /// Background sync loop.
     pub runner: Arc<Runner<DriveClient<Auth>>>,
+    /// Whether a Google OAuth client was found (`.env`, environment or build).
+    pub has_client: bool,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -154,7 +155,7 @@ pub async fn get_state(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
     devices.sort_by_key(|d| (!d.this, std::cmp::Reverse(d.last_sync_ms)));
     Ok(StateView {
         version: env!("CARGO_PKG_VERSION"),
-        has_client: !cfg.client_id.is_empty(),
+        has_client: state.has_client,
         signed_in: state.auth.signed_in(),
         email: state.auth.email(),
         device: DeviceView {
@@ -172,65 +173,38 @@ pub async fn get_state(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
     })
 }
 
-/// Saves the user's OAuth client ID and secret.
-#[tauri::command]
-pub async fn set_client(
-    state: State<'_, AppState>,
-    client_id: String,
-    client_secret: String,
-) -> CmdResult<()> {
-    service::check_client(&client_id, &client_secret)?;
-    let mut cfg = state.cfg.lock().await;
-    cfg.client_id = client_id.trim().to_string();
-    cfg.client_secret = client_secret.trim().to_string();
-    save(&state, &cfg).await?;
-    state.auth.set_creds(ClientCreds {
-        client_id: cfg.client_id.clone(),
-        client_secret: cfg.client_secret.clone(),
-    });
-    Ok(())
-}
-
-/// Opens Google's sign-in page in the system browser (RFC 8252) and finishes in the background.
+/// Opens Google's sign-in page in the system browser (RFC 8252) and waits for it to
+/// finish. The UI moves to the main screens as soon as this returns.
 #[tauri::command]
 pub async fn login(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    if !state.has_client {
+        return Err("No Google OAuth client is configured. Put GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in the .env file and restart GD Sync.".into());
+    }
     let pending = state.auth.begin_login().await.map_err(|e| e.to_string())?;
     app.opener()
         .open_url(pending.auth_url.clone(), None::<&str>)
         .map_err(|e| e.to_string())?;
-    let auth = Arc::clone(&state.auth);
-    let drive = state.drive.clone();
-    let runner = Arc::clone(&state.runner);
-    tauri::async_runtime::spawn(async move {
-        let now = || clock::to_ms(std::time::SystemTime::now());
-        match pending.wait(Duration::from_secs(600)).await {
-            Ok(token) => {
-                if let Err(e) = auth.store_new_token(token) {
-                    runner.note(Event {
-                        time_ms: now(),
-                        pair: String::new(),
-                        action: Action::Error,
-                        path: String::new(),
-                        device: None,
-                        detail: Some(e.to_string()),
-                    });
-                    return;
-                }
-                if let Ok(me) = drive.about().await {
-                    let _ = auth.set_email(me.email_address);
-                }
-                runner.sync_now();
-            }
-            Err(e) => runner.note(Event {
-                time_ms: now(),
-                pair: String::new(),
-                action: Action::Error,
-                path: String::new(),
-                device: None,
-                detail: Some(e.to_string()),
-            }),
-        }
+    let token = pending
+        .wait(Duration::from_secs(600))
+        .await
+        .map_err(|e| e.to_string())?;
+    state.auth.store_new_token(token).map_err(|e| e.to_string())?;
+    if let Ok(me) = state.drive.about().await {
+        let _ = state.auth.set_email(me.email_address);
+    }
+    state.runner.note(Event {
+        time_ms: clock::to_ms(std::time::SystemTime::now()),
+        pair: String::new(),
+        action: Action::Signin,
+        path: String::new(),
+        device: None,
+        detail: Some(format!(
+            "Signed in as {}",
+            state.auth.email().unwrap_or_else(|| "your Google account".into())
+        )),
     });
+    state.runner.sync_now();
+    let _ = app.emit("gds://changed", ());
     Ok(())
 }
 

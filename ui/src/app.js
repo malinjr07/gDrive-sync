@@ -19,6 +19,7 @@ const ACTION_LABELS = {
   error: "Error",
   warn: "Skipped",
   cleanup: "Cleaned recovery folder",
+  signin: "Signed in",
 };
 
 const TABS = ["folders", "devices", "activity", "settings"];
@@ -58,6 +59,7 @@ function field(labelText, input, hint) {
 export function createApp(root, api, { pollMs = 5000 } = {}) {
   let state = null;
   let settingsLoaded = false;
+  let loggingIn = false;
   let timer = null;
   const add = { source: "root", stack: [], chosen: null, step: 1 };
 
@@ -66,28 +68,23 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   const syncNowBtn = el("button", { id: "sync-now", class: "btn", hidden: true, onclick: () => run(api.syncNow) }, "Sync now");
   const header = el("header", { class: "top" }, el("div", { class: "brand" }, "GD Sync ", el("span", { id: "version", class: "muted" })), el("div", { class: "top-right" }, account, syncNowBtn));
 
-  const clientId = el("input", { id: "client-id", autocomplete: "off", spellcheck: "false", placeholder: "1234-abc.apps.googleusercontent.com" });
-  const clientSecret = el("input", { id: "client-secret", type: "password", autocomplete: "off" });
-  const setupError = el("p", { id: "setup-error", class: "err", role: "alert" });
-  const setup = el(
-    "section",
-    { id: "setup", class: "card", hidden: true },
-    el("h2", { text: "Connect your Google Cloud credentials" }),
-    el("p", { text: "GD Sync signs in with your own Google OAuth client, so your files only travel between this computer and Google. The README walks you through creating one (about ten minutes, once)." }),
-    field("Client ID", clientId),
-    field("Client secret", clientSecret),
-    el("button", { id: "save-client", class: "btn primary", onclick: saveClient }, "Save"),
-    setupError,
-  );
-
   const loginMsg = el("p", { id: "login-msg", class: "muted", role: "status" });
+  const noClient = el("p", {
+    id: "no-client",
+    class: "err",
+    role: "alert",
+    hidden: true,
+    text: "This copy of GD Sync has no Google OAuth client. Put GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in the .env file (see README → Google setup) and restart the app.",
+  });
+  const loginBtn = el("button", { id: "login", class: "btn primary big", onclick: login }, "Sign in with Google");
   const signin = el(
     "section",
-    { id: "signin", class: "card", hidden: true },
-    el("h2", { text: "Sign in to Google" }),
-    el("p", { text: "Your browser will open Google's sign-in page. Use the same Google account on every computer that should share folders." }),
-    el("button", { id: "login", class: "btn primary", onclick: login }, "Sign in with Google"),
+    { id: "signin", class: "card center", hidden: true },
+    el("h2", { text: "Welcome to GD Sync" }),
+    el("p", { text: "Mirror Google Drive folders to this computer, both ways, on every computer you use." }),
+    loginBtn,
     loginMsg,
+    noClient,
   );
 
   const tabButtons = TABS.map((t) =>
@@ -205,7 +202,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     ),
   );
 
-  root.replaceChildren(header, el("main", {}, setup, signin, appBox), addDialog);
+  root.replaceChildren(header, el("main", {}, signin, appBox), addDialog);
 
   // ---------- behaviour ----------
   async function run(fn) {
@@ -225,9 +222,10 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
       return;
     }
     root.querySelector("#version").textContent = state.version || "";
-    setup.hidden = !!state.has_client;
-    signin.hidden = !state.has_client || state.signed_in;
-    appBox.hidden = !(state.has_client && state.signed_in);
+    signin.hidden = !!state.signed_in;
+    appBox.hidden = !state.signed_in;
+    noClient.hidden = !!state.has_client;
+    if (!loggingIn) loginBtn.disabled = !state.has_client;
     syncNowBtn.hidden = appBox.hidden;
     account.textContent = state.signed_in ? `${state.email || "Signed in"} · ${state.device.name}` : "";
     renderPairs();
@@ -341,24 +339,20 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     showTab(next.dataset.tab);
   });
 
-  async function saveClient() {
-    setupError.textContent = "";
-    try {
-      await api.setClient(clientId.value.trim(), clientSecret.value.trim());
-    } catch (e) {
-      setupError.textContent = message(e);
-      return;
-    }
-    await refresh();
-  }
-
   async function login() {
-    loginMsg.textContent = "Finish signing in in the browser window that opened…";
+    loggingIn = true;
+    loginBtn.disabled = true;
+    loginMsg.textContent = "Your browser is open on Google's sign-in page. Come back here when you're done.";
     try {
       await api.login();
+      loginMsg.textContent = "";
     } catch (e) {
       loginMsg.textContent = message(e);
+    } finally {
+      loggingIn = false;
+      loginBtn.disabled = false;
     }
+    await refresh();
   }
 
   async function logout() {
