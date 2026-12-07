@@ -59,6 +59,9 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | SYNC-028 | Sync of a shared folder owned by someone else (edit access) uploads and downloads normally | integration | engine.rs |
 | SYNC-029 | `local_changed()` is false after a clean sync and true after any local add, edit or delete | integration | engine.rs |
 | SYNC-030 | Upload integrity: when Drive's returned MD5 differs from the local file, the state is not saved and the upload is retried next run | integration | engine.rs |
+| SYNC-032 | A folder that already matches Drive (e.g. the same external disk mirrored from a second PC) transfers nothing; each file is checked byte for byte and remembered | integration | engine.rs |
+| SYNC-033 | Byte-identical files with different modification dates are not transferred (content decides; FAT/exFAT and other OSes shift times) | integration | engine.rs |
+| SYNC-034 | After re-attaching a disk elsewhere, only files that really differ move: newer Drive copy downloads, newer disk copy uploads | integration | engine.rs |
 | SYNC-031 | Download integrity: a download whose MD5 does not match is discarded and the old local file is kept | integration | engine.rs |
 
 ## 1b. Parallel transfers

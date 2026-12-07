@@ -107,6 +107,9 @@ pub struct SyncResult {
     pub errors: usize,
     /// Items skipped (names, duplicates, type clashes).
     pub skipped: usize,
+    /// Files found on both sides with identical content, matched without any transfer.
+    #[serde(default)]
+    pub identical: usize,
     /// Files in sync after the run.
     pub files: usize,
     /// Devices that last synced files here, newest first.
@@ -860,7 +863,10 @@ impl<R: Remote> Run<'_, R> {
                 if e.is_none() || (local_changed && remote_changed) {
                     if let Some(rm) = &re.file.md5 {
                         if l.size == re.file.size && file_md5(&self.abs(&l.rel)).is_ok_and(|s| &s == rm) {
-                            self.record(k, &l.rel, &re.file); // identical (SYNC-006)
+                            // Same bytes on both sides (SYNC-006, SYNC-032): nothing to transfer,
+                            // whatever the timestamps say. Just remember they match.
+                            self.record(k, &l.rel, &re.file);
+                            self.res.identical += 1;
                             return;
                         }
                     }

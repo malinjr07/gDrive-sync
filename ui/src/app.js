@@ -313,6 +313,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
         if (st.last_sync_ms) {
           parts.push(`Last synced ${ago(st.last_sync_ms)}`, `${last.files || 0} files`);
           if (last.uploaded || last.downloaded) parts.push(`↑${last.uploaded || 0} ↓${last.downloaded || 0}`);
+          if (last.identical) parts.push(`${last.identical} already identical`);
           if (last.conflicts) parts.push(`${last.conflicts} conflicts`);
           if (last.skipped) parts.push(`${last.skipped} skipped`);
         } else {

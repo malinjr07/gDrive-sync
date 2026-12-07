@@ -744,3 +744,79 @@ async fn perf_002_unchanged_files_are_not_rehashed_or_relisted_needlessly() {
     // A clean re-run lists folders and reads the root, but never uploads or downloads.
     assert!(r.op_count() - ops <= 3, "ops used: {}", r.op_count() - ops);
 }
+
+// ---------- SYNC-032..034: a folder that already matches Drive (e.g. an external disk moved to another PC) ----------
+
+/// Device B mirrors the very same local folder (same disk) that device A already synced.
+fn same_disk(a: &Env, r: &FakeRemote, device: &str) -> Env {
+    let mut b = Env::new(r, device);
+    b.pair.local_path = a.pair.local_path.clone();
+    b
+}
+
+#[tokio::test]
+async fn sync_032_identical_folder_on_second_pc_transfers_nothing() {
+    let r = FakeRemote::new();
+    let a = Env::new(&r, "windows-pc");
+    for i in 0..20 {
+        a.write(
+            &format!("project/f{i}.txt"),
+            &format!("content {i}"),
+            base(&r) - HOUR,
+        );
+    }
+    a.sync().await;
+    let ops_before = r.op_count();
+
+    let b = same_disk(&a, &r, "ubuntu-pc");
+    let res = b.sync().await;
+    assert_eq!(
+        (res.uploaded, res.downloaded, res.conflicts, res.recovered),
+        (0, 0, 0, 0),
+        "{res:?}"
+    );
+    assert_eq!(res.identical, 20);
+    assert!(b.recovery_files().is_empty());
+    // Only listing calls were made: no uploads or downloads.
+    assert!(
+        r.op_count() - ops_before <= 4,
+        "ops: {}",
+        r.op_count() - ops_before
+    );
+    assert_eq!(b.sync().await.identical, 0, "matched files are remembered");
+}
+
+#[tokio::test]
+async fn sync_033_identical_bytes_with_different_dates_are_not_transferred() {
+    // Byte-for-byte equal wins over timestamps (FAT/exFAT disks and other OSes shift times).
+    let r = FakeRemote::new();
+    r.web_put(ROOT, "photo.jpg", b"same bytes", "Alice");
+    let e = Env::new(&r, "ubuntu-pc");
+    e.write("photo.jpg", "same bytes", base(&r) + 5 * HOUR);
+    let res = e.sync().await;
+    assert_eq!(
+        (res.uploaded, res.downloaded, res.conflicts, res.identical),
+        (0, 0, 0, 1)
+    );
+}
+
+#[tokio::test]
+async fn sync_034_only_real_differences_move_after_reattaching_a_disk() {
+    let r = FakeRemote::new();
+    let a = Env::new(&r, "windows-pc");
+    for name in ["same.txt", "cloud-newer.txt", "disk-newer.txt"] {
+        a.write(name, "v1", base(&r) - HOUR);
+    }
+    a.sync().await;
+    // While the disk is unplugged: someone edits one file on Drive...
+    r.web_put(ROOT, "cloud-newer.txt", b"v2 from drive", "Alice");
+    // ...and one file on the disk was edited after the last sync (newer than Drive's copy).
+    a.write("disk-newer.txt", "v2 on disk", base(&r) + HOUR);
+    let b = same_disk(&a, &r, "ubuntu-pc");
+    let res = b.sync().await;
+    assert_eq!(res.identical, 1, "same.txt matched without transfer");
+    assert_eq!(res.downloaded, 1);
+    assert_eq!(res.uploaded, 1);
+    assert_eq!(b.read("cloud-newer.txt").as_deref(), Some("v2 from drive"));
+    assert_eq!(r.text("disk-newer.txt").as_deref(), Some("v2 on disk"));
+}
