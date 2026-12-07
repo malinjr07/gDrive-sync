@@ -36,7 +36,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = app.path().app_data_dir()?;
     gds_core::fsutil::create_private_dir(&data_dir)?;
     init_logging(&data_dir);
-    let cfg = Config::load_or_init(&data_dir, &host_name())?;
+    let mut cfg = Config::load_or_init(&data_dir, &host_name())?;
+    if cfg.client_id.is_empty() {
+        if let Some((id, secret)) = service::load_env_creds(std::path::Path::new(".env")) {
+            cfg.client_id = id;
+            cfg.client_secret = secret;
+        }
+    }
     let auth = Arc::new(Auth::new(
         ClientCreds {
             client_id: cfg.client_id.clone(),

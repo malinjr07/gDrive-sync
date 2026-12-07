@@ -144,6 +144,39 @@ pub fn check_client(client_id: &str, client_secret: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// Reads `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` from process env or a `.env` file.
+pub fn load_env_creds(env_path: &Path) -> Option<(String, String)> {
+    let from_dotenv = std::fs::read_to_string(env_path).ok().map(|raw| {
+        let mut id = None;
+        let mut secret = None;
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                match k.trim() {
+                    "GOOGLE_CLIENT_ID" => id = Some(val.to_string()),
+                    "GOOGLE_CLIENT_SECRET" => secret = Some(val.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        (id, secret)
+    });
+    let id = std::env::var("GOOGLE_CLIENT_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| from_dotenv.as_ref().and_then(|(i, _)| i.clone()))?;
+    let secret = std::env::var("GOOGLE_CLIENT_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| from_dotenv.and_then(|(_, s)| s))?;
+    check_client(&id, &secret).ok()?;
+    Some((id.trim().to_string(), secret.trim().to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

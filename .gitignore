@@ -4,3 +4,6 @@
 /test-reports
 /src-tauri/gen
 *.log
+.env
+.env
+.env
