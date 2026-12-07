@@ -146,7 +146,7 @@ pub fn check_client(client_id: &str, client_secret: &str) -> Result<(), String> 
 
 /// Reads `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` from process env or a `.env` file.
 pub fn load_env_creds(env_path: &Path) -> Option<(String, String)> {
-    let from_dotenv = std::fs::read_to_string(env_path).ok().map(|raw| {
+    let from_dotenv = fs::read_to_string(env_path).ok().map(|raw| {
         let mut id = None;
         let mut secret = None;
         for line in raw.lines() {
