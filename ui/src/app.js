@@ -52,6 +52,47 @@ function ago(ms) {
   return new Date(ms).toLocaleString();
 }
 
+const UNITS = ["B", "KB", "MB", "GB", "TB"];
+export function fmtBytes(n) {
+  let v = Number(n) || 0;
+  let i = 0;
+  while (v >= 1024 && i < UNITS.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return `${i === 0 ? v : v.toFixed(v < 10 ? 1 : 0)} ${UNITS[i]}`;
+}
+
+// Status line for a running sync (UI-014).
+export function progressText(p) {
+  if (!p) return "";
+  const n = (x) => Number(x || 0).toLocaleString();
+  switch (p.stage) {
+    case "scanning":
+      return "Looking at files on this computer…";
+    case "listing":
+      return `Reading the Drive folder (${n(p.done)} of ${n(p.total)} folders so far)`;
+    case "folders":
+      return `Creating folders on Drive (${n(p.done)} of ${n(p.total)})`;
+    case "checking":
+      return `Comparing files (${n(p.done)} of ${n(p.total)})`;
+    case "transferring": {
+      const left = Math.max(0, (p.bytes_total || 0) - (p.bytes_done || 0));
+      return `Transferring ${n(p.done)} of ${n(p.total)} files · ${fmtBytes(left)} left · ${n(p.active)} running`;
+    }
+    default:
+      return "";
+  }
+}
+
+function progressFraction(p) {
+  if (!p || !p.total) return null;
+  if (p.stage === "transferring" && p.bytes_total) return Math.min(1, (p.bytes_done || 0) / p.bytes_total);
+  return Math.min(1, p.done / p.total);
+}
+
+export const PAGE_SIZES = [50, 100, 300];
+
 function field(labelText, input, hint) {
   return el("div", { class: "field" }, el("label", {}, el("span", { class: "label", text: labelText }), input), hint ? el("p", { class: "hint", text: hint }) : null);
 }
@@ -134,11 +175,28 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   );
 
   const eventsBody = el("tbody", { id: "events" });
+  const act = { page: 0, size: loadPageSize(), total: 0 };
+  const pageSizeSel = el(
+    "select",
+    { id: "act-size", "aria-label": "Rows per page", onchange: () => setPageSize(Number(pageSizeSel.value)) },
+    ...PAGE_SIZES.map((n) => el("option", { value: String(n), selected: n === act.size }, String(n))),
+  );
+  const pageInfo = el("span", { id: "act-info", class: "muted", "aria-live": "polite" });
+  const prevBtn = el("button", { id: "act-prev", class: "btn small", onclick: () => goPage(act.page - 1) }, "‹ Previous");
+  const nextBtn = el("button", { id: "act-next", class: "btn small", onclick: () => goPage(act.page + 1) }, "Next ›");
+  const pager = el(
+    "div",
+    { id: "act-pager", class: "pager" },
+    el("label", { class: "inline" }, el("span", { class: "muted", text: "Rows per page" }), pageSizeSel),
+    pageInfo,
+    el("div", { class: "inline" }, prevBtn, nextBtn),
+  );
   const activityTab = el(
     "section",
     { id: "tab-activity", role: "tabpanel", hidden: true },
     el("h2", { text: "Activity" }),
     el("table", { class: "grid" }, el("thead", {}, el("tr", {}, ...["Time", "Folder", "What happened", "File", "From device"].map((h) => el("th", { text: h })))), eventsBody),
+    pager,
   );
 
   const sDevice = el("input", { id: "s-device", maxlength: "60" });
@@ -330,6 +388,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
             el("span", { class: `badge ${st.state || "idle"}`, text: STATE_LABELS[st.state] || st.state || "Up to date" }),
           ),
           el("div", { class: "pair-summary", text: parts.join(" · ") }),
+          st.state === "syncing" && st.progress ? progressBlock(st.progress) : null,
           st.last_error ? el("div", { class: "pair-err", role: "alert", text: st.last_error }) : null,
           el(
             "div",
@@ -353,19 +412,71 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     );
   }
 
+  function progressBlock(p) {
+    const f = progressFraction(p);
+    return el(
+      "div",
+      { class: "pair-progress" },
+      el("div", { class: "pair-progress-text", "aria-live": "polite", text: progressText(p) }),
+      f === null
+        ? el("progress", { "aria-label": "Sync progress" })
+        : el("progress", { "aria-label": "Sync progress", max: "1000", value: String(Math.round(f * 1000)) }),
+    );
+  }
+
   function renderDevices() {
     devicesBody.replaceChildren(
       ...state.devices.map((d) => el("tr", {}, el("td", { text: d.this ? `${d.name} (this computer)` : d.name }), el("td", { text: String(d.files) }), el("td", { text: ago(d.last_sync_ms) }))),
     );
   }
 
-  async function refreshActivity() {
-    let evs = [];
+  function loadPageSize() {
     try {
-      evs = await api.getActivity(300);
+      const n = Number(window.localStorage?.getItem("gds.activityPageSize"));
+      return PAGE_SIZES.includes(n) ? n : PAGE_SIZES[0];
+    } catch {
+      return PAGE_SIZES[0];
+    }
+  }
+
+  async function setPageSize(n) {
+    if (!PAGE_SIZES.includes(n)) return;
+    act.size = n;
+    act.page = 0;
+    try {
+      window.localStorage?.setItem("gds.activityPageSize", String(n));
+    } catch {
+      // storage may be unavailable; the choice still applies until restart
+    }
+    await refreshActivity();
+  }
+
+  async function goPage(p) {
+    const pages = Math.max(1, Math.ceil(act.total / act.size));
+    act.page = Math.min(Math.max(0, p), pages - 1);
+    await refreshActivity();
+  }
+
+  async function refreshActivity() {
+    let res;
+    try {
+      res = await api.getActivity(act.size, act.page * act.size);
     } catch {
       return;
     }
+    // Older backends return a bare list.
+    const evs = Array.isArray(res) ? res : res?.events || [];
+    act.total = Array.isArray(res) ? evs.length : Number(res?.total || 0);
+    const pages = Math.max(1, Math.ceil(act.total / act.size));
+    if (act.page > pages - 1) {
+      act.page = pages - 1;
+      return refreshActivity();
+    }
+    const from = act.total ? act.page * act.size + 1 : 0;
+    const to = act.page * act.size + evs.length;
+    pageInfo.textContent = `${from}–${to} of ${act.total} · page ${act.page + 1} of ${pages}`;
+    prevBtn.disabled = act.page === 0;
+    nextBtn.disabled = act.page >= pages - 1;
     eventsBody.replaceChildren(
       ...evs.map((e) =>
         el(

@@ -17,7 +17,7 @@ export const removePair = (id) => invoke("remove_pair", { id });
 export const syncNow = () => invoke("sync_now");
 export const saveSettings = (input) => invoke("save_settings", { input });
 export const setAutostart = (on) => invoke("set_autostart", { on });
-export const getActivity = (limit) => invoke("get_activity", { limit });
+export const getActivity = (limit, offset = 0) => invoke("get_activity", { limit, offset });
 export const openPath = (path) => invoke("open_path", { path });
 export const quit = () => invoke("quit");
 export const confirm = (message) => window.confirm(message);

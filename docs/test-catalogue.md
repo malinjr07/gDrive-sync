@@ -231,6 +231,8 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | UI-003 | View-only Drive folders are greyed out and cannot be picked | ui | ui.test.js |
 | UI-004 | Add-folder flow sends the chosen Drive folder ID and the picked local path | ui | ui.test.js |
 | UI-012 | Add-folder dialog works like Drive's Move dialog: current-location breadcrumb, Suggested / Starred / All locations tabs, My Drive / Shared drives / Computers / Shared with me, search, open on double-click, select the folder being viewed | ui | ui.test.js |
+| UI-013 | Activity tab pages through events newest first with 50 / 100 / 300 per page, Previous / Next and a page count; the choice is kept | ui + integration | ui.test.js, `src-tauri` runner tests |
+| UI-014 | Each syncing folder shows a live status line (stage, counts, data left, transfers running) and a progress bar | ui | ui.test.js |
 | UI-005 | Settings form sends all values; server-side errors are shown next to the form | ui | ui.test.js |
 | UI-006 | Activity table shows time, folder, action, file and device | ui | ui.test.js |
 | UI-007 | Devices tab marks this computer | ui | ui.test.js |
@@ -248,6 +250,10 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | PERF-003 | 2,000-file first sync finishes under 10 s against the fake Drive | integration | engine.rs (SYNC-027) |
 | PERF-004 | Idle memory under 150 MB and CPU near 0% with 3 pairs | manual | checklist |
 | PERF-005 | Downloads stream to disk; memory does not grow with file size (1 GB file) | manual | checklist |
+| PERF-006 | MD5 checks run on worker threads, so hashing a big file never stalls the other parallel transfers; identical files still match without transfer | integration | progress.rs |
+| PERF-007 | Progress is reported for every stage (scan, list, folders, check, transfer) in order, with file and byte counts; UI refreshes are throttled (~0.7 s) and progress clears after the run | integration | progress.rs, `src-tauri` runner tests |
+| PERF-008 | The Drive tree is listed one depth level at a time, 10 folders at once, and a deep and wide tree is listed completely | integration | progress.rs |
+| PERF-009 | Folders that exist only locally are created on Drive level by level, 8 at once, each exactly once, before any upload is queued; a second device mirrors the tree | integration | progress.rs |
 
 ## 11. Code quality and maintainability (ISO 25010: maintainability)
 

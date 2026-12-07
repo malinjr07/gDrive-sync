@@ -14,8 +14,8 @@ use std::future::Future;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::Poll;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, SecondsFormat, Utc};
@@ -167,6 +167,107 @@ impl From<StateError> for SyncError {
 /// Receives activity events.
 pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
 
+/// Which part of a run is going on, for the status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// Walking the local folder.
+    Scanning,
+    /// Reading the Drive folder tree.
+    Listing,
+    /// Creating folders on Drive that only exist locally.
+    Folders,
+    /// Comparing files to decide what to transfer.
+    Checking,
+    /// Uploading and downloading.
+    Transferring,
+}
+
+/// How far a run has got (PERF-007).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    /// Current stage.
+    pub stage: Stage,
+    /// Items finished in this stage.
+    pub done: u64,
+    /// Items known in this stage (may grow while listing).
+    pub total: u64,
+    /// Bytes finished (transfer stage only).
+    pub bytes_done: u64,
+    /// Bytes to move in total (transfer stage only).
+    pub bytes_total: u64,
+    /// Transfers running right now (transfer stage only).
+    pub active: usize,
+}
+
+impl Progress {
+    fn of(stage: Stage, done: u64, total: u64) -> Self {
+        Self {
+            stage,
+            done,
+            total,
+            bytes_done: 0,
+            bytes_total: 0,
+            active: 0,
+        }
+    }
+}
+
+/// Receives [`Progress`] updates; called often, so it should be cheap.
+pub type ProgressSink = Arc<dyn Fn(Progress) + Send + Sync>;
+
+fn report(sink: Option<&ProgressSink>, p: Progress) {
+    if let Some(f) = sink {
+        f(p);
+    }
+}
+
+/// Drive folders listed at once while reading the tree.
+const LIST_PARALLEL: usize = 10;
+/// Drive folders created at once (one depth level at a time).
+const MKDIR_PARALLEL: usize = 8;
+
+type BoxFut<'a, O> = Pin<Box<dyn Future<Output = O> + Send + 'a>>;
+
+/// Runs `futs` with at most `limit` in flight and returns their outputs in input order.
+/// `on_done` gets the number finished so far after each one.
+async fn run_limited<'a, O: Send>(
+    futs: Vec<BoxFut<'a, O>>,
+    limit: usize,
+    mut on_done: impl FnMut(usize) + Send,
+) -> Vec<O> {
+    let mut out: Vec<Option<O>> = std::iter::repeat_with(|| None).take(futs.len()).collect();
+    let mut pending = futs.into_iter().enumerate();
+    let mut running: Vec<(usize, BoxFut<'a, O>)> = Vec::new();
+    let mut finished = 0;
+    loop {
+        while running.len() < limit.max(1) {
+            let Some(next) = pending.next() else { break };
+            running.push(next);
+        }
+        let next = std::future::poll_fn(|cx| {
+            if running.is_empty() {
+                return Poll::Ready(None);
+            }
+            for i in 0..running.len() {
+                if let Poll::Ready(v) = running[i].1.as_mut().poll(cx) {
+                    let (idx, _) = running.swap_remove(i);
+                    return Poll::Ready(Some((idx, v)));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        let Some((idx, v)) = next else { break };
+        if let Some(slot) = out.get_mut(idx) {
+            *slot = Some(v);
+        }
+        finished += 1;
+        on_done(finished);
+    }
+    out.into_iter().flatten().collect()
+}
+
 /// Everything a run needs. Cheap to build for each cycle.
 pub struct Syncer<R> {
     /// The Drive client (or a fake).
@@ -189,6 +290,8 @@ pub struct Syncer<R> {
     pub log: EventSink,
     /// How many transfers run at once.
     pub limits: TransferLimits,
+    /// Optional progress receiver for the status line.
+    pub progress: Option<ProgressSink>,
 }
 
 /// Parallel transfer limits.
@@ -325,6 +428,43 @@ fn file_md5(p: &Path) -> io::Result<String> {
         h.update(&buf[..n]);
     }
     Ok(hex::encode(h.finalize()))
+}
+
+struct HashSlot {
+    result: Option<io::Result<String>>,
+    waker: Option<Waker>,
+}
+
+/// MD5 of a file, computed on its own thread so hashing a large file never stalls
+/// the other transfers polled by the same task (PERF-006).
+async fn hash_file(p: PathBuf) -> io::Result<String> {
+    let slot = Arc::new(Mutex::new(HashSlot {
+        result: None,
+        waker: None,
+    }));
+    let worker = Arc::clone(&slot);
+    let job = move || {
+        let r = file_md5(&p);
+        let mut g = worker.lock().unwrap_or_else(PoisonError::into_inner);
+        g.result = Some(r);
+        if let Some(w) = g.waker.take() {
+            w.wake();
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("gds-hash".into()).spawn(job) {
+        return Err(io::Error::other(e));
+    }
+    std::future::poll_fn(|cx| {
+        let mut g = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        match g.result.take() {
+            Some(r) => Poll::Ready(r),
+            None => {
+                g.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    })
+    .await
 }
 
 fn set_mtime(p: &Path, ms: i64) {
@@ -468,6 +608,7 @@ impl<R: Remote> Syncer<R> {
             state_path,
             jobs: Vec::new(),
         };
+        report(self.progress.as_ref(), Progress::of(Stage::Scanning, 0, 0));
         let (local, links, warns) = scan_local(&pair.local_path, &self.recovery_root, self.os)?;
         run.local = local;
         run.links = links;
@@ -567,68 +708,187 @@ impl<R: Remote> Run<'_, R> {
         }
     }
 
+    /// Reads the Drive tree one depth level at a time, listing up to
+    /// [`LIST_PARALLEL`] folders at once (PERF-008).
     async fn list_remote(&mut self) -> Result<(), RemoteError> {
         let s = self.s;
         let os = s.os;
-        let mut queue = VecDeque::from([(self.pair.remote_id.clone(), String::new())]);
-        while let Some((id, rel)) = queue.pop_front() {
-            let kids = s.remote.list_children(&id).await?;
-            let mut chosen: BTreeMap<String, RemoteEntry> = BTreeMap::new();
-            for f in kids {
-                if f.trashed || f.is_shortcut() {
-                    continue;
-                }
-                let child = join_rel(&rel, &f.name);
-                if !valid_name(&f.name, os) {
-                    self.warn(
-                        &child,
-                        "this name cannot be used as a file name on this computer; skipped",
-                    );
-                    continue;
-                }
-                let entry = RemoteEntry {
-                    rel: child.clone(),
-                    file: f,
-                    parent: id.clone(),
-                };
-                if entry.file.is_google_native() {
-                    self.native
-                        .insert(key_of(&format!("{child}{LINK_SUFFIX}"), os), entry);
-                    continue;
-                }
-                let k = key_of(&child, os);
-                if let Some(prev) = chosen.get(&k) {
-                    // Drive allows two items with one name; keep the newest.
-                    let newer = entry.file.modified_ms > prev.file.modified_ms
-                        && entry.file.is_folder() == prev.file.is_folder();
-                    let dropped = if newer {
-                        prev.rel.clone()
-                    } else {
-                        entry.rel.clone()
-                    };
-                    if newer {
-                        chosen.insert(k, entry);
+        let sink = s.progress.clone();
+        let mut level = vec![(self.pair.remote_id.clone(), String::new())];
+        let mut listed: u64 = 0;
+        let mut known: u64 = 1;
+        report(sink.as_ref(), Progress::of(Stage::Listing, 0, known));
+        while !level.is_empty() {
+            let futs: Vec<BoxFut<'_, Result<Vec<RemoteFile>, RemoteError>>> = level
+                .iter()
+                .map(|(id, _)| {
+                    let id = id.clone();
+                    Box::pin(async move { s.remote.list_children(&id).await }) as BoxFut<'_, _>
+                })
+                .collect();
+            let (base, total, sk) = (listed, known, sink.clone());
+            let results = run_limited(futs, LIST_PARALLEL, move |n| {
+                report(sk.as_ref(), Progress::of(Stage::Listing, base + n as u64, total));
+            })
+            .await;
+            listed += level.len() as u64;
+            let mut queue = Vec::new();
+            for ((id, rel), kids) in level.into_iter().zip(results) {
+                let kids = kids?;
+                let mut chosen: BTreeMap<String, RemoteEntry> = BTreeMap::new();
+                for f in kids {
+                    if f.trashed || f.is_shortcut() {
+                        continue;
                     }
-                    self.warn(
-                        &dropped,
-                        "another item in this Drive folder has the same name; only the newest is synced",
-                    );
-                    continue;
+                    let child = join_rel(&rel, &f.name);
+                    if !valid_name(&f.name, os) {
+                        self.warn(
+                            &child,
+                            "this name cannot be used as a file name on this computer; skipped",
+                        );
+                        continue;
+                    }
+                    let entry = RemoteEntry {
+                        rel: child.clone(),
+                        file: f,
+                        parent: id.clone(),
+                    };
+                    if entry.file.is_google_native() {
+                        self.native
+                            .insert(key_of(&format!("{child}{LINK_SUFFIX}"), os), entry);
+                        continue;
+                    }
+                    let k = key_of(&child, os);
+                    if let Some(prev) = chosen.get(&k) {
+                        // Drive allows two items with one name; keep the newest.
+                        let newer = entry.file.modified_ms > prev.file.modified_ms
+                            && entry.file.is_folder() == prev.file.is_folder();
+                        let dropped = if newer {
+                            prev.rel.clone()
+                        } else {
+                            entry.rel.clone()
+                        };
+                        if newer {
+                            chosen.insert(k, entry);
+                        }
+                        self.warn(
+                            &dropped,
+                            "another item in this Drive folder has the same name; only the newest is synced",
+                        );
+                        continue;
+                    }
+                    chosen.insert(k, entry);
                 }
-                chosen.insert(k, entry);
-            }
-            let parent_key = key_of(&rel, os);
-            for (k, e) in chosen {
-                *self.remote_kids.entry(parent_key.clone()).or_insert(0) += 1;
-                if e.file.is_folder() {
-                    queue.push_back((e.file.id.clone(), e.rel.clone()));
-                } else {
-                    self.note_device(&e.file);
+                let parent_key = key_of(&rel, os);
+                for (k, e) in chosen {
+                    *self.remote_kids.entry(parent_key.clone()).or_insert(0) += 1;
+                    if e.file.is_folder() {
+                        queue.push((e.file.id.clone(), e.rel.clone()));
+                    } else {
+                        self.note_device(&e.file);
+                    }
+                    self.remote.insert(k, e);
                 }
-                self.remote.insert(k, e);
             }
+            known += queue.len() as u64;
+            level = queue;
         }
         Ok(())
+    }
+
+    /// Creates every folder in `rels` (and any missing ancestor) on Drive, one depth
+    /// level at a time with up to [`MKDIR_PARALLEL`] at once, so a new tree of
+    /// thousands of folders takes minutes, not hours (PERF-009).
+    async fn create_missing_dirs(&mut self, rels: Vec<String>) {
+        let mut by_depth: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        for rel in rels {
+            let mut cur = String::new();
+            for part in rel.split('/') {
+                cur = join_rel(&cur, part);
+                if !self.remote.contains_key(&self.key(&cur)) {
+                    by_depth
+                        .entry(cur.matches('/').count())
+                        .or_default()
+                        .insert(cur.clone());
+                }
+            }
+        }
+        let total: u64 = by_depth.values().map(|v| v.len() as u64).sum();
+        if total == 0 {
+            return;
+        }
+        let s = self.s;
+        let sink = s.progress.clone();
+        let props = self.props();
+        let props = &props;
+        let mut done: u64 = 0;
+        report(sink.as_ref(), Progress::of(Stage::Folders, 0, total));
+        for (_, rels) in by_depth {
+            let mut work: Vec<(String, String)> = Vec::new();
+            for rel in rels {
+                let prel = parent_rel(&rel).to_string();
+                if prel.is_empty() {
+                    work.push((rel, self.pair.remote_id.clone()));
+                    continue;
+                }
+                match self.remote.get(&self.key(&prel)) {
+                    Some(p) if p.file.is_folder() => {
+                        let id = p.file.id.clone();
+                        work.push((rel, id));
+                    }
+                    Some(_) => self.fail(&rel, format!("{prel} is a file on Drive, not a folder")),
+                    None => self.fail(
+                        &rel,
+                        "its parent folder could not be created on Drive; will retry",
+                    ),
+                }
+            }
+            let futs: Vec<BoxFut<'_, Result<RemoteFile, RemoteError>>> = work
+                .iter()
+                .map(|(rel, pid)| {
+                    let (name, pid) = (base_name(rel).to_string(), pid.clone());
+                    Box::pin(async move { s.remote.create_folder(&pid, &name, props).await }) as BoxFut<'_, _>
+                })
+                .collect();
+            let (base, sk) = (done, sink.clone());
+            let results = run_limited(futs, MKDIR_PARALLEL, move |n| {
+                report(sk.as_ref(), Progress::of(Stage::Folders, base + n as u64, total));
+            })
+            .await;
+            done += work.len() as u64;
+            for ((rel, pid), r) in work.into_iter().zip(results) {
+                let f = match r {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.fail(&rel, e);
+                        continue;
+                    }
+                };
+                let k = self.key(&rel);
+                let pk = self.key(parent_rel(&rel));
+                *self.remote_kids.entry(pk).or_insert(0) += 1;
+                self.st.entries.insert(
+                    k.clone(),
+                    StateEntry {
+                        rel: rel.clone(),
+                        id: f.id.clone(),
+                        is_dir: true,
+                        ..StateEntry::default()
+                    },
+                );
+                self.remote.insert(
+                    k,
+                    RemoteEntry {
+                        rel: rel.clone(),
+                        file: f,
+                        parent: pid,
+                    },
+                );
+                self.emit(Action::Mkdir, &rel, Some(self.s.device_name.clone()), None);
+            }
+            // Keep what exists so a restart does not lose track of it.
+            let _ = self.st.save(&self.state_path);
+        }
     }
 
     /// Stops when one side is suddenly empty but used to have files: usually an
@@ -687,6 +947,7 @@ impl<R: Remote> Run<'_, R> {
             }
         }
 
+        let mut new_dirs = Vec::new(); // folders only on this device
         let mut gone_remote = BTreeSet::new(); // folders deleted on Drive
         let mut gone_local = BTreeSet::new(); // folders deleted locally
         for k in &dirs {
@@ -705,11 +966,7 @@ impl<R: Remote> Run<'_, R> {
                         },
                     );
                 }
-                (Some(l), None) if !has_state => {
-                    if let Err(e) = self.ensure_remote_dir(&l.rel).await {
-                        self.fail(&l.rel, e);
-                    }
-                }
+                (Some(l), None) if !has_state => new_dirs.push(l.rel),
                 (None, Some(re)) if !has_state => {
                     if let Err(e) = fs::create_dir_all(self.abs(&re.rel)) {
                         self.fail(&re.rel, e);
@@ -748,7 +1005,14 @@ impl<R: Remote> Run<'_, R> {
             }
         }
 
-        for k in &files {
+        self.create_missing_dirs(new_dirs).await;
+
+        let sink = self.s.progress.clone();
+        let total = files.len() as u64;
+        for (i, k) in files.iter().enumerate() {
+            if i % 50 == 0 {
+                report(sink.as_ref(), Progress::of(Stage::Checking, i as u64, total));
+            }
             self.sync_file(k).await;
         }
         self.run_jobs().await;
@@ -835,9 +1099,13 @@ impl<R: Remote> Run<'_, R> {
             local_changed = e
                 .as_ref()
                 .is_none_or(|e| l.size != e.local_size || l.mod_ns != e.local_mod_ns);
-            if let Some(e) = e.as_ref().filter(|e| local_changed && l.size == e.size) {
-                if let (Some(m), Ok(sum)) = (&e.md5, file_md5(&self.abs(&l.rel))) {
-                    if *m == sum {
+            let known = e
+                .as_ref()
+                .filter(|e| local_changed && l.size == e.size)
+                .and_then(|e| e.md5.clone());
+            if let Some(m) = known {
+                if let Ok(sum) = hash_file(self.abs(&l.rel)).await {
+                    if m == sum {
                         // Only the timestamp moved (SYNC-005).
                         local_changed = false;
                         if let Some(ent) = self.st.entries.get_mut(k) {
@@ -862,7 +1130,8 @@ impl<R: Remote> Run<'_, R> {
             (Some(l), Some(re)) => {
                 if e.is_none() || (local_changed && remote_changed) {
                     if let Some(rm) = &re.file.md5 {
-                        if l.size == re.file.size && file_md5(&self.abs(&l.rel)).is_ok_and(|s| &s == rm) {
+                        if l.size == re.file.size && hash_file(self.abs(&l.rel)).await.is_ok_and(|s| &s == rm)
+                        {
                             // Same bytes on both sides (SYNC-006, SYNC-032): nothing to transfer,
                             // whatever the timestamps say. Just remember they match.
                             self.record(k, &l.rel, &re.file);
@@ -1025,6 +1294,15 @@ impl<R: Remote> Run<'_, R> {
         let limits = self.s.limits;
         let mut running: Running<'_> = Vec::new();
         let mut active_bytes: u64 = 0;
+        let sink = self.s.progress.clone();
+        let mut prog = Progress {
+            stage: Stage::Transferring,
+            done: 0,
+            total: queue.len() as u64,
+            bytes_done: 0,
+            bytes_total: queue.iter().map(Job::size).sum(),
+            active: 0,
+        };
         loop {
             while let Some(size) = queue.front().map(Job::size) {
                 if !limits.admits(running.len(), active_bytes, size) {
@@ -1034,6 +1312,8 @@ impl<R: Remote> Run<'_, R> {
                 active_bytes = active_bytes.saturating_add(size);
                 running.push(Box::pin(async move { (size, execute(cx, job).await) }));
             }
+            prog.active = running.len();
+            report(sink.as_ref(), prog.clone());
             let next = std::future::poll_fn(|ctx| {
                 if running.is_empty() {
                     return Poll::Ready(None);
@@ -1049,6 +1329,8 @@ impl<R: Remote> Run<'_, R> {
             .await;
             let Some((size, outcome)) = next else { break };
             active_bytes = active_bytes.saturating_sub(size);
+            prog.done += 1;
+            prog.bytes_done = prog.bytes_done.saturating_add(size);
             self.apply(outcome);
             self.save_soon();
         }
@@ -1338,7 +1620,7 @@ async fn fetch<R: Remote>(cx: &Ctx<'_, R>, re: &RemoteEntry, dest: &Path) -> Res
         return Err(e.to_string());
     }
     if let Some(want) = &re.file.md5 {
-        match file_md5(&tmp) {
+        match hash_file(tmp.clone()).await {
             Ok(got) if &got == want => {}
             Ok(_) => {
                 let _ = fs::remove_file(&tmp);
@@ -1366,7 +1648,7 @@ async fn exec_upload<R: Remote>(
     parent: String,
 ) -> Outcome {
     let abs = cx.abs(&l.rel);
-    let sum = match file_md5(&abs) {
+    let sum = match hash_file(abs.clone()).await {
         Ok(s) => s,
         Err(e) => {
             return Outcome::Failed {

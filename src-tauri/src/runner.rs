@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use gds_core::clock::{self, SystemClock};
 use gds_core::config::Config;
-use gds_core::engine::{Action, Event, SyncResult, Syncer, TransferLimits};
+use gds_core::engine::{Action, Event, Progress, ProgressSink, Stage, SyncResult, Syncer, TransferLimits};
 use gds_core::names::Os;
 use gds_core::recovery::clean_recovery;
 use gds_core::remote::{Remote, RemoteError};
@@ -48,9 +48,24 @@ pub struct PairStatus {
     pub last_error: Option<String>,
     /// Counts from the last run.
     pub last: SyncResult,
+    /// How far the current run has got (only while syncing).
+    #[serde(default)]
+    pub progress: Option<Progress>,
 }
 
-const MAX_EVENTS: usize = 500;
+/// One page of the activity list, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityPage {
+    /// Events on this page.
+    pub events: Vec<Event>,
+    /// Events kept in total (for the page count).
+    pub total: usize,
+}
+
+/// Events kept in memory for the Activity tab (older ones stay in the log file).
+pub const MAX_EVENTS: usize = 3000;
+/// Least time between two progress-driven UI refreshes.
+const PROGRESS_EVERY: Duration = Duration::from_millis(700);
 const FULL_SYNC_EVERY: Duration = Duration::from_secs(600);
 
 /// In-memory activity ring plus an append-only JSON-lines file.
@@ -104,14 +119,23 @@ impl EventLog {
 
     /// Newest first.
     pub fn recent(&self, limit: usize) -> Vec<Event> {
+        self.page(0, limit).events
+    }
+
+    /// `limit` events after skipping the `offset` newest (UI-013).
+    pub fn page(&self, offset: usize, limit: usize) -> ActivityPage {
         self.events
             .lock()
-            .map(|g| g.iter().rev().take(limit).cloned().collect())
+            .map(|g| ActivityPage {
+                events: g.iter().rev().skip(offset).take(limit).cloned().collect(),
+                total: g.len(),
+            })
             .unwrap_or_default()
     }
 }
 
-type Callback = Box<dyn Fn() + Send + Sync>;
+type Callback = Arc<dyn Fn() + Send + Sync>;
+type Statuses = Arc<Mutex<HashMap<String, PairStatus>>>;
 type Predicate = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// Runs sync cycles for all pairs.
@@ -119,7 +143,7 @@ pub struct Runner<R> {
     data_dir: PathBuf,
     remote: R,
     cfg: Arc<tokio::sync::Mutex<Config>>,
-    status: Mutex<HashMap<String, PairStatus>>,
+    status: Statuses,
     log: Arc<EventLog>,
     token: tokio::sync::Mutex<Option<String>>,
     last_full: Mutex<HashMap<String, Instant>>,
@@ -168,7 +192,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             data_dir,
             remote,
             cfg,
-            status: Mutex::new(HashMap::new()),
+            status: Arc::new(Mutex::new(HashMap::new())),
             log,
             token: tokio::sync::Mutex::new(None),
             last_full: Mutex::new(HashMap::new()),
@@ -177,7 +201,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             wake: tokio::sync::Notify::new(),
             force: AtomicBool::new(false),
             signed_in: Box::new(|| true),
-            on_change: Box::new(|| {}),
+            on_change: Arc::new(|| {}),
         }
     }
 
@@ -191,7 +215,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
     /// Called whenever status or activity changes (the app tells the UI to refresh).
     #[must_use]
     pub fn on_change(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
-        self.on_change = Box::new(f);
+        self.on_change = Arc::new(f);
         self
     }
 
@@ -211,6 +235,39 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
     #[must_use]
     pub fn events(&self, limit: usize) -> Vec<Event> {
         self.log.recent(limit)
+    }
+
+    /// One page of activity, newest first.
+    #[must_use]
+    pub fn activity_page(&self, offset: usize, limit: usize) -> ActivityPage {
+        self.log.page(offset, limit)
+    }
+
+    /// Progress receiver for one pair: stores the latest report in its status and
+    /// tells the UI at most every [`PROGRESS_EVERY`], or at once when the stage changes.
+    fn progress_sink(&self, id: &str) -> ProgressSink {
+        let status = Arc::clone(&self.status);
+        let notify = Arc::clone(&self.on_change);
+        let id = id.to_string();
+        let last: Mutex<(Option<Instant>, Option<Stage>)> = Mutex::new((None, None));
+        Arc::new(move |p: Progress| {
+            let stage = p.stage;
+            if let Ok(mut g) = status.lock() {
+                if let Some(s) = g.get_mut(&id) {
+                    s.progress = Some(p);
+                }
+            }
+            let due = last.lock().is_ok_and(|mut l| {
+                let due = l.1 != Some(stage) || l.0.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY);
+                if due {
+                    *l = (Some(Instant::now()), Some(stage));
+                }
+                due
+            });
+            if due {
+                notify();
+            }
+        })
     }
 
     /// Records an app-level event (sign-in, errors outside a sync run).
@@ -286,7 +343,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
         }
 
         let sink = Arc::clone(&self.log);
-        let syncer = Syncer {
+        let mut syncer = Syncer {
             remote: self.remote.clone(),
             device_id: cfg.device_id.clone(),
             device_name: cfg.device_name.clone(),
@@ -301,6 +358,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                 bytes: u64::from(cfg.parallel_mb.max(1)) * 1024 * 1024,
                 hard_cap: 100,
             },
+            progress: None,
         };
 
         for p in &cfg.pairs {
@@ -324,7 +382,9 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                 continue;
             }
             self.set_status(&p.id, |s| s.state = "syncing".into());
+            syncer.progress = Some(self.progress_sink(&p.id));
             let result = syncer.sync_pair(p).await;
+            self.set_status(&p.id, |s| s.progress = None);
             if let Ok(mut g) = self.last_full.lock() {
                 g.insert(p.id.clone(), Instant::now());
             }

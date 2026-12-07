@@ -20,7 +20,7 @@ use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt as _;
 use tauri_plugin_opener::OpenerExt as _;
 
-use crate::runner::{PairStatus, Runner};
+use crate::runner::{ActivityPage, PairStatus, Runner};
 use crate::service::{self, SettingsInput};
 
 /// Everything the commands share.
@@ -355,8 +355,14 @@ pub async fn set_autostart(app: AppHandle, on: bool) -> CmdResult<()> {
 
 /// Recent activity, newest first.
 #[tauri::command]
-pub async fn get_activity(state: State<'_, AppState>, limit: usize) -> CmdResult<Vec<Event>> {
-    Ok(state.runner.events(limit.min(500)))
+pub async fn get_activity(
+    state: State<'_, AppState>,
+    limit: usize,
+    offset: Option<usize>,
+) -> CmdResult<ActivityPage> {
+    Ok(state
+        .runner
+        .activity_page(offset.unwrap_or(0), limit.clamp(1, 500)))
 }
 
 /// Opens a mirrored folder or the recovery folder in the file manager.

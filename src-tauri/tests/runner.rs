@@ -1,4 +1,5 @@
 //! PERF-001 (docs/test-catalogue.md): an idle check uses the changes feed and does not list Drive.
+//! PERF-007: progress refreshes are throttled and cleared. UI-013: activity paging.
 #![allow(missing_docs, clippy::unwrap_used)]
 
 use std::path::Path;
@@ -7,6 +8,7 @@ use std::sync::Arc;
 
 use gd_sync_lib::runner::{ChangeFeed, Runner};
 use gds_core::config::{Config, PairConfig};
+use gds_core::engine::{Action, Event};
 use gds_core::remote::{Props, Remote, RemoteError, RemoteFile};
 use gds_core::testing::{FakeRemote, ROOT};
 
@@ -92,4 +94,76 @@ async fn perf_001_idle_cycle_does_not_list_drive() {
     let status = runner.status();
     assert_eq!(status["p1"].state, "idle");
     assert!(!runner.events(50).is_empty());
+}
+
+#[tokio::test]
+async fn perf_007_progress_drives_ui_refresh_and_clears_after_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut cfg = Config::load_or_init(&data, "pc").unwrap();
+    cfg.pairs.push(PairConfig {
+        id: "p1".into(),
+        remote_id: ROOT.into(),
+        remote_name: "Shared".into(),
+        remote_owner: None,
+        local_path: dir.path().join("mirror"),
+        enabled: true,
+    });
+    cfg.save(&data).unwrap();
+    let fake = FakeRemote::new();
+    for i in 0..20 {
+        fake.web_put(ROOT, &format!("f{i}.txt"), b"x", "Alice");
+    }
+    let remote = WithChanges {
+        inner: fake.clone(),
+        pending: Arc::new(AtomicUsize::new(0)),
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    let runner = Runner::new(data.clone(), remote).on_change(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+    });
+    runner.cycle(true).await;
+    assert!(dir.path().join("mirror/f19.txt").exists());
+    // Status changes plus one refresh per stage at least, but throttled well
+    // below one per file.
+    let n = calls.load(Ordering::SeqCst);
+    assert!(n >= 4, "expected stage refreshes, got {n}");
+    assert!(n < 40, "progress refreshes must be throttled, got {n}");
+    assert_eq!(
+        runner.status()["p1"].progress,
+        None,
+        "progress is cleared after the run"
+    );
+}
+
+#[tokio::test]
+async fn ui_013_activity_pages_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let runner = Runner::new(
+        data,
+        WithChanges {
+            inner: FakeRemote::new(),
+            pending: Arc::new(AtomicUsize::new(0)),
+        },
+    );
+    for i in 0..120 {
+        runner.note(Event {
+            time_ms: i,
+            pair: String::new(),
+            action: Action::Error,
+            path: format!("e{i}"),
+            device: None,
+            detail: None,
+        });
+    }
+    let p1 = runner.activity_page(0, 50);
+    assert_eq!(p1.total, 120);
+    assert_eq!(p1.events.len(), 50);
+    assert_eq!(p1.events[0].path, "e119");
+    let p3 = runner.activity_page(100, 50);
+    assert_eq!(p3.events.len(), 20);
+    assert_eq!(p3.events.last().unwrap().path, "e0");
+    assert!(runner.activity_page(200, 50).events.is_empty());
 }

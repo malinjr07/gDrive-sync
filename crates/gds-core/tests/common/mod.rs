@@ -66,6 +66,7 @@ impl Env {
             clock: clock.clone(),
             log: Arc::new(move |e| sink.lock().unwrap().push(e)),
             limits: TransferLimits::default(),
+            progress: None,
         };
         Self {
             dir,

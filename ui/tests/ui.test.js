@@ -1,6 +1,6 @@
 // UI tests. IDs refer to docs/test-catalogue.md.
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { createApp } from "../src/app.js";
+import { createApp, progressText, fmtBytes } from "../src/app.js";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
@@ -303,6 +303,78 @@ describe("UI-006 / UI-007 activity and devices", () => {
     await click("[data-tab='devices']");
     expect($("#devices").textContent).toContain("ubuntu-pc (this computer)");
     expect($("#devices").textContent).toContain("windows-pc");
+  });
+});
+
+describe("UI-013 activity pagination", () => {
+  const evs = (n, from) => Array.from({ length: n }, (_, i) => ({ time_ms: 0, pair: "W", action: "upload", path: `f${from - i}`, device: "pc", detail: null }));
+
+  it("pages with 50 / 100 / 300 per page and remembers the choice", async () => {
+    window.localStorage.clear();
+    const api = fakeApi(() => baseState());
+    const TOTAL = 420;
+    api.getActivity.mockImplementation(async (limit, offset) => ({ events: evs(Math.max(0, Math.min(limit, TOTAL - offset)), TOTAL - 1 - offset), total: TOTAL }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='activity']");
+
+    const sizes = [...root.querySelectorAll("#act-size option")].map((o) => o.value);
+    expect(sizes).toEqual(["50", "100", "300"]);
+    expect(api.getActivity).toHaveBeenLastCalledWith(50, 0);
+    expect(root.querySelectorAll("#events tr").length).toBe(50);
+    expect($("#act-info").textContent).toContain("1–50 of 420");
+    expect($("#act-info").textContent).toContain("page 1 of 9");
+    expect($("#act-prev").disabled).toBe(true);
+
+    await click("#act-next");
+    expect(api.getActivity).toHaveBeenLastCalledWith(50, 50);
+    expect($("#events tr td.path").textContent).toBe("f369");
+    expect($("#act-prev").disabled).toBe(false);
+
+    $("#act-size").value = "300";
+    $("#act-size").dispatchEvent(new Event("change"));
+    await flush();
+    await flush();
+    expect(api.getActivity).toHaveBeenLastCalledWith(300, 0);
+    expect(root.querySelectorAll("#events tr").length).toBe(300);
+    await click("#act-next");
+    expect(api.getActivity).toHaveBeenLastCalledWith(300, 300);
+    expect(root.querySelectorAll("#events tr").length).toBe(120);
+    expect($("#act-next").disabled).toBe(true);
+    expect(window.localStorage.getItem("gds.activityPageSize")).toBe("300");
+
+    // A new window starts with the saved size.
+    app.destroy();
+    root.replaceChildren();
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='activity']");
+    expect($("#act-size").value).toBe("300");
+    expect(api.getActivity).toHaveBeenLastCalledWith(300, 0);
+  });
+});
+
+describe("UI-014 live sync progress", () => {
+  it("describes each stage", () => {
+    expect(progressText({ stage: "folders", done: 45, total: 300 })).toBe("Creating folders on Drive (45 of 300)");
+    expect(progressText({ stage: "listing", done: 3, total: 10 })).toContain("Reading the Drive folder");
+    const t = progressText({ stage: "transferring", done: 12, total: 340, bytes_done: 0, bytes_total: 3.2 * 1024 ** 3, active: 30 });
+    expect(t).toContain("Transferring 12 of 340 files");
+    expect(t).toContain("3.2 GB left");
+    expect(t).toContain("30 running");
+    expect(fmtBytes(0)).toBe("0 B");
+    expect(fmtBytes(1536)).toBe("1.5 KB");
+  });
+
+  it("shows a status line and bar on a syncing folder only", async () => {
+    const progress = { stage: "transferring", done: 5, total: 10, bytes_done: 50, bytes_total: 100, active: 3 };
+    const api = fakeApi(() => baseState({ pairs: [pair({ status: { state: "syncing", last: {}, progress } }), pair({ id: "p2", status: { state: "idle", last: {}, progress: null } })] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    const blocks = root.querySelectorAll(".pair-progress");
+    expect(blocks.length).toBe(1);
+    expect(blocks[0].textContent).toContain("Transferring 5 of 10 files");
+    expect(blocks[0].querySelector("progress").getAttribute("value")).toBe("500");
   });
 });
 

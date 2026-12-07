@@ -34,17 +34,18 @@ struct Inner {
     max_inflight: usize,
 }
 
-/// A future that is pending `n` times (waking itself) before it completes,
-/// so concurrent transfers really overlap in tests.
-struct YieldTimes(usize);
+/// A future that stays pending (waking itself) for `n` yields and at least
+/// `n` × 10 ms, so concurrent transfers really overlap in tests even while
+/// checksums are computed on other threads.
+struct YieldTimes(usize, std::time::Instant);
 
 impl std::future::Future for YieldTimes {
     type Output = ();
     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        if self.0 == 0 {
+        if self.0 == 0 && std::time::Instant::now() >= self.1 {
             return std::task::Poll::Ready(());
         }
-        self.0 -= 1;
+        self.0 = self.0.saturating_sub(1);
         cx.waker().wake_by_ref();
         std::task::Poll::Pending
     }
@@ -327,7 +328,7 @@ impl FakeRemote {
         self.inner.lock().unwrap().ops
     }
 
-    /// Makes every upload and download yield `n` times, so parallel transfers overlap.
+    /// Makes every upload and download yield `n` times (and take `n` × 10 ms), so parallel transfers overlap.
     pub fn slow_transfers(&self, n: usize) {
         self.inner.lock().unwrap().transfer_yields = n;
     }
@@ -345,7 +346,8 @@ impl FakeRemote {
             g.max_inflight = g.max_inflight.max(g.inflight);
             g.transfer_yields
         };
-        YieldTimes(n).await;
+        let hold = std::time::Duration::from_millis(10 * n as u64);
+        YieldTimes(n, std::time::Instant::now() + hold).await;
         self.inner.lock().unwrap().inflight -= 1;
     }
 

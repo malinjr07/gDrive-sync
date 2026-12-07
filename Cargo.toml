@@ -54,3 +54,11 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# `tauri dev` builds: optimise dependencies (TLS, MD5, JSON, HTTP) so syncing in a
+# dev build is not throttled by unoptimised crypto. Our own crates stay quick to rebuild.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.gds-core]
+opt-level = 1
