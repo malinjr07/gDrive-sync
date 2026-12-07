@@ -145,6 +145,8 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   const sRecovery = el("input", { id: "s-recovery" });
   const sRetention = el("input", { id: "s-retention", type: "number", min: "0", max: "3650" });
   const sInterval = el("input", { id: "s-interval", type: "number", min: "10", max: "3600" });
+  const sParFiles = el("input", { id: "s-par-files", type: "number", min: "1", max: "100" });
+  const sParMb = el("input", { id: "s-par-mb", type: "number", min: "1", max: "4096" });
   const sAutostart = el("input", { id: "s-autostart", type: "checkbox" });
   const settingsMsg = el("span", { id: "settings-msg", class: "muted", role: "status" });
   const settingsTab = el(
@@ -166,6 +168,13 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     ),
     field("Keep recovered files for (days)", sRetention, "0 keeps them forever."),
     field("Check for changes every (seconds)", sInterval),
+    el(
+      "div",
+      { class: "two-col" },
+      field("Files transferred at the same time", sParFiles),
+      field("…or up to this much data at once (MB)", sParMb),
+    ),
+    el("p", { class: "hint", text: "Uploads and downloads run in parallel: always this many files at once, and more small files while the data in flight stays under the MB limit (whichever allows more). At most 100 at once." }),
     el("label", { class: "check" }, sAutostart, " Start GD Sync when I log in (it runs in the system tray)"),
     el("div", { class: "inline" }, el("button", { id: "save-settings", class: "btn primary", onclick: saveSettings }, "Save settings"), settingsMsg),
     el("hr"),
@@ -284,6 +293,8 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
       sRecovery.value = state.settings.recovery_path;
       sRetention.value = String(state.settings.retention_days);
       sInterval.value = String(state.settings.interval_secs);
+      sParFiles.value = String(state.settings.parallel_files ?? 30);
+      sParMb.value = String(state.settings.parallel_mb ?? 100);
       sAutostart.checked = !!state.settings.autostart;
     }
     if (!activityTab.hidden) await refreshActivity();
@@ -426,6 +437,8 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
         recovery_path: sRecovery.value,
         retention_days: Number(sRetention.value),
         interval_secs: Number(sInterval.value),
+        parallel_files: Number(sParFiles.value),
+        parallel_mb: Number(sParMb.value),
       });
       if (sAutostart.checked !== !!state.settings.autostart) await api.setAutostart(sAutostart.checked);
       settingsMsg.textContent = "Saved.";

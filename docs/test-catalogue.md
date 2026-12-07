@@ -61,6 +61,18 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | SYNC-030 | Upload integrity: when Drive's returned MD5 differs from the local file, the state is not saved and the upload is retried next run | integration | engine.rs |
 | SYNC-031 | Download integrity: a download whose MD5 does not match is discarded and the old local file is kept | integration | engine.rs |
 
+## 1b. Parallel transfers
+
+| ID | Test | Type | Where |
+|---|---|---|---|
+| XFER-001 | Admission rule: always up to 30 files at once whatever their size; more while bytes in flight stay ≤ 100 MB (whichever allows more); never more than 100 | unit | `crates/gds-core/tests/transfers.rs` |
+| XFER-002 | Large files run exactly `files` at a time | integration | transfers.rs |
+| XFER-003 | Small files fill the byte budget beyond `files` | integration | transfers.rs |
+| XFER-004 | Hard cap applies; downloads are parallel too | integration | transfers.rs |
+| XFER-005 | Parallel uploads and downloads give the same result as sequential ones, and the next run is idle | integration | transfers.rs |
+| XFER-006 | A single file larger than the byte budget still transfers | integration | transfers.rs |
+| XFER-007 | Parallel settings (1–100 files, 1–4096 MB) are validated in Rust and saved | unit | `src-tauri/tests/service.rs` |
+
 ## 2. Safety and recovery (ISO 25010: reliability — fault tolerance, recoverability)
 
 | ID | Test | Type | Where |

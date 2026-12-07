@@ -81,24 +81,32 @@ async fn sec_010_inputs_validated_in_rust() {
             recovery_path: dir.path().join("r"),
             retention_days: 1,
             interval_secs: 30,
+            parallel_files: 30,
+            parallel_mb: 100,
         },
         SettingsInput {
             device_name: "pc".into(),
             recovery_path: PathBuf::from("rel"),
             retention_days: 1,
             interval_secs: 30,
+            parallel_files: 30,
+            parallel_mb: 100,
         },
         SettingsInput {
             device_name: "pc".into(),
             recovery_path: dir.path().join("r"),
             retention_days: 99_999,
             interval_secs: 30,
+            parallel_files: 30,
+            parallel_mb: 100,
         },
         SettingsInput {
             device_name: "pc".into(),
             recovery_path: dir.path().join("r"),
             retention_days: 1,
             interval_secs: 1,
+            parallel_files: 30,
+            parallel_mb: 100,
         },
     ];
     for b in bad {
@@ -130,6 +138,8 @@ async fn sec_010_recovery_cannot_overlap_a_pair() {
         recovery_path: dir.path().join("mirror/rec"),
         retention_days: 1,
         interval_secs: 30,
+        parallel_files: 30,
+        parallel_mb: 100,
     };
     assert!(apply_settings(&mut cfg, s, Os::current()).is_err());
 }
@@ -251,4 +261,27 @@ mod creds {
             "bad env and empty embedded secret are ignored"
         );
     }
+}
+
+#[test]
+fn xfer_007_parallel_settings_are_validated_and_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::load_or_init(dir.path(), "host").unwrap();
+    assert_eq!((cfg.parallel_files, cfg.parallel_mb), (30, 100), "defaults");
+    let mk = |f, m| SettingsInput {
+        device_name: "pc".into(),
+        recovery_path: dir.path().join("rec"),
+        retention_days: 30,
+        interval_secs: 30,
+        parallel_files: f,
+        parallel_mb: m,
+    };
+    for (f, m) in [(0, 100), (101, 100), (30, 0), (30, 5000)] {
+        assert!(
+            apply_settings(&mut cfg, mk(f, m), Os::current()).is_err(),
+            "{f} {m}"
+        );
+    }
+    apply_settings(&mut cfg, mk(50, 250), Os::current()).unwrap();
+    assert_eq!((cfg.parallel_files, cfg.parallel_mb), (50, 250));
 }

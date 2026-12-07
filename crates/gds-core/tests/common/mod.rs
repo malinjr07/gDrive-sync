@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gds_core::clock::FixedClock;
 use gds_core::config::PairConfig;
-use gds_core::engine::{Event, SyncError, SyncResult, Syncer};
+use gds_core::engine::{Event, SyncError, SyncResult, Syncer, TransferLimits};
 use gds_core::names::Os;
 use gds_core::testing::{FakeRemote, ROOT};
 
@@ -65,6 +65,7 @@ impl Env {
             os,
             clock: clock.clone(),
             log: Arc::new(move |e| sink.lock().unwrap().push(e)),
+            limits: TransferLimits::default(),
         };
         Self {
             dir,

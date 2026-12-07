@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use gds_core::clock::{self, SystemClock};
 use gds_core::config::Config;
-use gds_core::engine::{Action, Event, SyncResult, Syncer};
+use gds_core::engine::{Action, Event, SyncResult, Syncer, TransferLimits};
 use gds_core::names::Os;
 use gds_core::recovery::clean_recovery;
 use gds_core::remote::{Remote, RemoteError};
@@ -296,6 +296,11 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             os: Os::current(),
             clock: Arc::new(SystemClock),
             log: Arc::new(move |e| sink.push(e)),
+            limits: TransferLimits {
+                files: cfg.parallel_files.max(1) as usize,
+                bytes: u64::from(cfg.parallel_mb.max(1)) * 1024 * 1024,
+                hard_cap: 100,
+            },
         };
 
         for p in &cfg.pairs {

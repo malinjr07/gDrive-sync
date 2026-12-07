@@ -54,6 +54,8 @@ pub struct SettingsView {
     recovery_path: String,
     retention_days: u32,
     interval_secs: u32,
+    parallel_files: u32,
+    parallel_mb: u32,
     autostart: bool,
 }
 
@@ -166,6 +168,8 @@ pub async fn get_state(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
             recovery_path: cfg.recovery_path.display().to_string(),
             retention_days: cfg.retention_days,
             interval_secs: cfg.interval_secs,
+            parallel_files: cfg.parallel_files,
+            parallel_mb: cfg.parallel_mb,
             autostart: app.autolaunch().is_enabled().unwrap_or(false),
         },
         pairs,

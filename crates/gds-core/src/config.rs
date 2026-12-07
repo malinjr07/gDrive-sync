@@ -56,6 +56,31 @@ pub struct Config {
     /// Folder pairs.
     #[serde(default)]
     pub pairs: Vec<PairConfig>,
+    /// Transfers that may always run together, whatever their size.
+    #[serde(default = "default_parallel_files")]
+    pub parallel_files: u32,
+    /// Megabytes that may be in flight when more transfers than `parallel_files` run.
+    #[serde(default = "default_parallel_mb")]
+    pub parallel_mb: u32,
+}
+
+fn default_parallel_files() -> u32 {
+    30
+}
+
+fn default_parallel_mb() -> u32 {
+    100
+}
+
+/// Checks the parallel transfer settings (XFER-007).
+pub fn validate_transfer_limits(files: u32, mb: u32) -> Result<(), ConfigError> {
+    if !(1..=100).contains(&files) {
+        return Err(invalid("Parallel files must be 1 to 100."));
+    }
+    if !(1..=4096).contains(&mb) {
+        return Err(invalid("Parallel data must be 1 to 4096 MB."));
+    }
+    Ok(())
 }
 
 /// Configuration errors.
@@ -123,6 +148,8 @@ impl Config {
                     retention_days: 30,
                     interval_secs: 30,
                     pairs: Vec::new(),
+                    parallel_files: default_parallel_files(),
+                    parallel_mb: default_parallel_mb(),
                 };
                 c.save(dir)?;
                 Ok(c)

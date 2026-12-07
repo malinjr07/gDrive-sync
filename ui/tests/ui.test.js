@@ -11,7 +11,7 @@ function baseState(over = {}) {
     signed_in: true,
     email: "me@gmail.com",
     device: { id: "abc", name: "ubuntu-pc" },
-    settings: { recovery_path: "/home/u/.local/share/gd-sync/Recovery", retention_days: 30, interval_secs: 30, autostart: false },
+    settings: { recovery_path: "/home/u/.local/share/gd-sync/Recovery", retention_days: 30, interval_secs: 30, parallel_files: 30, parallel_mb: 100, autostart: false },
     pairs: [],
     devices: [{ name: "ubuntu-pc", files: 0, last_sync_ms: null, this: true }],
     ...over,
@@ -263,6 +263,8 @@ describe("UI-005 settings", () => {
       recovery_path: "/home/u/.local/share/gd-sync/Recovery",
       retention_days: 0,
       interval_secs: 60,
+      parallel_files: 30,
+      parallel_mb: 100,
     });
     api.saveSettings.mockRejectedValueOnce(new Error("check interval must be 10 to 3600 seconds"));
     type("#s-interval", "5");

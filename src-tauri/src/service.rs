@@ -21,6 +21,20 @@ pub struct SettingsInput {
     pub retention_days: u32,
     /// Seconds between checks.
     pub interval_secs: u32,
+    /// Transfers that always run together (1–100).
+    #[serde(default = "thirty")]
+    pub parallel_files: u32,
+    /// Megabytes in flight for extra small-file transfers (1–4096).
+    #[serde(default = "hundred")]
+    pub parallel_mb: u32,
+}
+
+fn thirty() -> u32 {
+    30
+}
+
+fn hundred() -> u32 {
+    100
 }
 
 /// Drive IDs are short and URL-safe; anything else is rejected before it reaches the API.
@@ -105,6 +119,8 @@ pub fn apply_settings(cfg: &mut Config, input: SettingsInput, os: Os) -> Result<
         input.interval_secs,
     )
     .map_err(|e| e.to_string())?;
+    gds_core::config::validate_transfer_limits(input.parallel_files, input.parallel_mb)
+        .map_err(|e| e.to_string())?;
     for p in &cfg.pairs {
         if overlaps(&input.recovery_path, &p.local_path, os) {
             return Err(format!(
@@ -117,6 +133,8 @@ pub fn apply_settings(cfg: &mut Config, input: SettingsInput, os: Os) -> Result<
     cfg.recovery_path = input.recovery_path;
     cfg.retention_days = input.retention_days;
     cfg.interval_secs = input.interval_secs;
+    cfg.parallel_files = input.parallel_files;
+    cfg.parallel_mb = input.parallel_mb;
     Ok(())
 }
 

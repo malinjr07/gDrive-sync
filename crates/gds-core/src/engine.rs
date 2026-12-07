@@ -10,9 +10,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::fs;
+use std::future::Future;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, SecondsFormat, Utc};
@@ -181,6 +184,43 @@ pub struct Syncer<R> {
     pub clock: Arc<dyn Clock>,
     /// Activity sink.
     pub log: EventSink,
+    /// How many transfers run at once.
+    pub limits: TransferLimits,
+}
+
+/// Parallel transfer limits.
+///
+/// A new upload or download starts while **either** fewer than `files` transfers
+/// are running **or** the bytes in flight stay within `bytes` — whichever lets more
+/// run — but never more than `hard_cap` at once. So big files run 30 at a time,
+/// and small files run in larger batches until 100 MB is in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferLimits {
+    /// Files that may always run together, whatever their size (default 30).
+    pub files: usize,
+    /// Bytes that may be in flight when more than `files` transfers run (default 100 MB).
+    pub bytes: u64,
+    /// Absolute ceiling on parallel transfers, to stay inside Google's rate limits (default 100).
+    pub hard_cap: usize,
+}
+
+impl Default for TransferLimits {
+    fn default() -> Self {
+        Self {
+            files: 30,
+            bytes: 100 * 1024 * 1024,
+            hard_cap: 100,
+        }
+    }
+}
+
+impl TransferLimits {
+    /// Whether one more transfer of `size` bytes may start now (XFER-001..003).
+    #[must_use]
+    pub fn admits(&self, running: usize, bytes_in_flight: u64, size: u64) -> bool {
+        running < self.hard_cap.max(1)
+            && (running < self.files.max(1) || bytes_in_flight.saturating_add(size) <= self.bytes)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -423,6 +463,7 @@ impl<R: Remote> Syncer<R> {
             devs: BTreeMap::new(),
             remote_kids: HashMap::new(),
             state_path,
+            jobs: Vec::new(),
         };
         let (local, links, warns) = scan_local(&pair.local_path, &self.recovery_root, self.os)?;
         run.local = local;
@@ -458,6 +499,7 @@ struct Run<'a, R> {
     devs: BTreeMap<String, DeviceSeen>,
     remote_kids: HashMap<String, i64>,
     state_path: PathBuf,
+    jobs: Vec<Job>,
 }
 
 impl<R: Remote> Run<'_, R> {
@@ -706,6 +748,7 @@ impl<R: Remote> Run<'_, R> {
         for k in &files {
             self.sync_file(k).await;
         }
+        self.run_jobs().await;
 
         // Folders deleted on the other side, deepest first, once empty.
         for k in dirs.iter().rev() {
@@ -821,17 +864,21 @@ impl<R: Remote> Run<'_, R> {
                             return;
                         }
                     }
-                    self.conflict(k, &l, &re).await;
+                    self.conflict(k, &l, &re);
                 } else if local_changed {
-                    self.upload(k, &l, Some(&re)).await;
+                    self.plan_upload(k, &l, Some(&re)).await;
                 } else if remote_changed {
-                    self.download(k, &re, Some(&l)).await;
+                    self.jobs.push(Job::Download {
+                        k: k.to_string(),
+                        re: re.clone(),
+                        expect: Some(l.clone()),
+                    });
                 }
             }
             (Some(l), None) => {
                 if e.is_none() || local_changed {
                     self.st.entries.remove(k); // the Drive copy is gone; upload as new (SYNC-012)
-                    self.upload(k, &l, None).await;
+                    self.plan_upload(k, &l, None).await;
                     return;
                 }
                 // Deleted on Drive and unchanged here: keep a copy in recovery (SYNC-010).
@@ -847,7 +894,11 @@ impl<R: Remote> Run<'_, R> {
             (None, Some(re)) => {
                 if e.is_none() || remote_changed {
                     self.st.entries.remove(k);
-                    self.download(k, &re, None).await; // SYNC-011
+                    self.jobs.push(Job::Download {
+                        k: k.to_string(),
+                        re: re.clone(),
+                        expect: None,
+                    }); // SYNC-011
                     return;
                 }
                 // Deleted here and unchanged on Drive: Drive trash (SYNC-009).
@@ -875,40 +926,39 @@ impl<R: Remote> Run<'_, R> {
     }
 
     /// Both sides changed: the newest version wins; the other goes to recovery.
-    async fn conflict(&mut self, k: &str, l: &LocalEntry, re: &RemoteEntry) {
+    /// Local wins: queue "save the Drive copy to recovery, then upload".
+    /// Drive wins: move the local copy to recovery now, then queue the download.
+    fn conflict(&mut self, k: &str, l: &LocalEntry, re: &RemoteEntry) {
         self.res.conflicts += 1;
         if l.mod_ms > re.file.modified_ms {
-            if let Err(err) = self.recover_remote(re, "older than this device's copy").await {
-                self.fail(&l.rel, err);
-                return;
-            }
-            self.emit(
-                Action::Conflict,
-                &l.rel,
-                Some(self.s.device_name.clone()),
-                Some("both sides changed; kept this device's newer version".into()),
-            );
-            self.upload(k, l, Some(re)).await;
-        } else {
-            if !self.unchanged_since_scan(l) {
-                return;
-            }
-            let from = origin(&re.file);
-            let me = self.s.device_name.clone();
-            if let Err(err) = self.recover_local(l, &me, l.mtime, &format!("older than the copy from {from}"))
-            {
-                self.fail(&l.rel, err);
-                return;
-            }
-            self.emit(
-                Action::Conflict,
-                &l.rel,
-                Some(from.clone()),
-                Some(format!("both sides changed; kept the newer version from {from}")),
-            );
-            self.local.remove(k);
-            self.download(k, re, None).await;
+            self.jobs.push(Job::KeepLocal {
+                k: k.to_string(),
+                l: l.clone(),
+                re: re.clone(),
+            });
+            return;
         }
+        if !self.unchanged_since_scan(l) {
+            return;
+        }
+        let from = origin(&re.file);
+        let me = self.s.device_name.clone();
+        if let Err(err) = self.recover_local(l, &me, l.mtime, &format!("older than the copy from {from}")) {
+            self.fail(&l.rel, err);
+            return;
+        }
+        self.emit(
+            Action::Conflict,
+            &l.rel,
+            Some(from.clone()),
+            Some(format!("both sides changed; kept the newer version from {from}")),
+        );
+        self.local.remove(k);
+        self.jobs.push(Job::Download {
+            k: k.to_string(),
+            re: re.clone(),
+            expect: None,
+        });
     }
 
     fn recover_local(&mut self, l: &LocalEntry, from: &str, synced: SystemTime, why: &str) -> io::Result<()> {
@@ -931,165 +981,148 @@ impl<R: Remote> Run<'_, R> {
         Ok(())
     }
 
-    async fn recover_remote(&mut self, re: &RemoteEntry, why: &str) -> Result<(), String> {
-        let from = origin(&re.file);
-        let dst = recovery_dest(
-            &self.s.recovery_root,
-            &from,
-            self.s.today(),
-            synced_at(&re.file),
-            &self.pair.remote_name,
-            &re.rel,
-        );
-        self.fetch(re, &dst).await?;
-        self.res.recovered += 1;
-        self.emit(
-            Action::Recover,
-            &re.rel,
-            Some(from),
-            Some(format!("{why}; saved to {}", dst.display())),
-        );
-        Ok(())
-    }
-
-    /// Downloads to `<dest>.gdsync-part`, checks the MD5, then renames into place.
-    async fn fetch(&self, re: &RemoteEntry, dest: &Path) -> Result<(), String> {
-        if let Some(dir) = dest.parent() {
-            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let mut tmp_name = dest.as_os_str().to_owned();
-        tmp_name.push(PART_SUFFIX);
-        let tmp = PathBuf::from(tmp_name);
-        if let Err(e) = self.s.remote.download_to(&re.file.id, &tmp).await {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.to_string());
-        }
-        if let Some(want) = &re.file.md5 {
-            match file_md5(&tmp) {
-                Ok(got) if &got == want => {}
-                Ok(_) => {
-                    let _ = fs::remove_file(&tmp);
-                    return Err("downloaded file is damaged (checksum mismatch); will retry".into());
-                }
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e.to_string());
-                }
-            }
-        }
-        if let Err(e) = fs::rename(&tmp, dest) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.to_string());
-        }
-        set_mtime(dest, re.file.modified_ms);
-        Ok(())
-    }
-
-    /// Writes the Drive version into the mirror. `expect` is the local file seen
-    /// in the scan; if it changed since, the download waits for the next run (SEC-021).
-    async fn download(&mut self, k: &str, re: &RemoteEntry, expect: Option<&LocalEntry>) {
-        let rel = expect.map_or_else(|| re.rel.clone(), |l| l.rel.clone());
-        let abs = self.abs(&rel);
-        match expect {
-            Some(l) if !self.unchanged_since_scan(l) => return,
-            None if abs.symlink_metadata().is_ok() => return,
-            _ => {}
-        }
-        if let Err(err) = self.fetch(re, &abs).await {
-            self.fail(&rel, err);
-            return;
-        }
-        let Ok(md) = fs::metadata(&abs) else {
-            self.fail(&rel, "file vanished after download");
-            return;
-        };
-        let mtime = md.modified().unwrap_or(UNIX_EPOCH);
-        self.local.insert(
-            k.to_string(),
-            LocalEntry {
-                rel: rel.clone(),
-                is_dir: false,
-                size: md.len(),
-                mtime,
-                mod_ns: clock::to_ns(mtime),
-                mod_ms: clock::to_ms(mtime),
-            },
-        );
-        self.record(k, &rel, &re.file);
-        self.res.downloaded += 1;
-        self.emit(Action::Download, &rel, Some(origin(&re.file)), None);
-    }
-
-    /// Sends the local file to Drive, updating `re` when it exists.
-    async fn upload(&mut self, k: &str, l: &LocalEntry, re: Option<&RemoteEntry>) {
-        let abs = self.abs(&l.rel);
-        let sum = match file_md5(&abs) {
-            Ok(s) => s,
-            Err(err) => {
-                self.fail(&l.rel, err);
-                return;
-            }
-        };
-        let props = self.props();
-        let s = self.s;
-        let result = match re {
-            Some(re) => s
-                .remote
-                .update(&re.file.id, &abs, l.mod_ms, &props)
-                .await
-                .map(|f| (f, re.parent.clone())),
+    /// Queues an upload. New files get their Drive parent folder created first
+    /// (folder creation stays sequential so two uploads never create the same folder).
+    async fn plan_upload(&mut self, k: &str, l: &LocalEntry, re: Option<&RemoteEntry>) {
+        let (update_id, parent) = match re {
+            Some(re) => (Some(re.file.id.clone()), re.parent.clone()),
             None => match self.ensure_remote_dir(parent_rel(&l.rel)).await {
-                Ok(parent) => s
-                    .remote
-                    .upload(&parent, base_name(&l.rel), &abs, l.mod_ms, &props)
-                    .await
-                    .map(|f| (f, parent)),
-                Err(err) => Err(err),
+                Ok(p) => (None, p),
+                Err(err) => {
+                    self.fail(&l.rel, err);
+                    return;
+                }
             },
         };
-        let (f, parent) = match result {
-            Ok(x) => x,
-            Err(err) => {
-                self.fail(&l.rel, err);
-                return;
-            }
-        };
-        if re.is_none() {
-            let pk = self.key(parent_rel(&l.rel));
-            *self.remote_kids.entry(pk).or_insert(0) += 1;
-        }
-        self.remote.insert(
-            k.to_string(),
-            RemoteEntry {
-                rel: l.rel.clone(),
-                file: f.clone(),
-                parent,
-            },
-        );
+        self.jobs.push(Job::Upload {
+            k: k.to_string(),
+            l: l.clone(),
+            update_id,
+            parent,
+        });
+    }
 
-        if f.md5.as_deref().is_some_and(|m| m != sum) {
-            // Drive got different bytes (file changed while uploading, or damage).
-            // Record it so the next run sees a local change and uploads again (SYNC-030).
-            self.st.entries.insert(
-                k.to_string(),
-                StateEntry {
-                    rel: l.rel.clone(),
-                    id: f.id.clone(),
-                    is_dir: false,
-                    md5: f.md5.clone(),
-                    size: f.size,
-                    remote_mod_ms: f.modified_ms,
-                    local_mod_ns: i64::MIN,
-                    local_size: l.size,
-                },
-            );
-            self.fail(&l.rel, "Drive received different content than this file (it may have changed during upload); will retry");
+    /// Runs the queued transfers in parallel within [`TransferLimits`] and applies
+    /// each result as it finishes.
+    async fn run_jobs(&mut self) {
+        let mut queue: VecDeque<Job> = std::mem::take(&mut self.jobs).into();
+        if queue.is_empty() {
             return;
         }
-        self.record(k, &l.rel, &f);
-        self.note_device(&f);
-        self.res.uploaded += 1;
-        self.emit(Action::Upload, &l.rel, Some(self.s.device_name.clone()), None);
+        let cx = Ctx {
+            s: self.s,
+            pair: self.pair,
+            props: self.props(),
+            today: self.s.today(),
+        };
+        let cx = &cx;
+        let limits = self.s.limits;
+        let mut running: Running<'_> = Vec::new();
+        let mut active_bytes: u64 = 0;
+        loop {
+            while let Some(size) = queue.front().map(Job::size) {
+                if !limits.admits(running.len(), active_bytes, size) {
+                    break;
+                }
+                let Some(job) = queue.pop_front() else { break };
+                active_bytes = active_bytes.saturating_add(size);
+                running.push(Box::pin(async move { (size, execute(cx, job).await) }));
+            }
+            let next = std::future::poll_fn(|ctx| {
+                if running.is_empty() {
+                    return Poll::Ready(None);
+                }
+                for i in 0..running.len() {
+                    if let Poll::Ready(v) = running[i].as_mut().poll(ctx) {
+                        drop(running.swap_remove(i));
+                        return Poll::Ready(Some(v));
+                    }
+                }
+                Poll::Pending
+            })
+            .await;
+            let Some((size, outcome)) = next else { break };
+            active_bytes = active_bytes.saturating_sub(size);
+            self.apply(outcome);
+            self.save_soon();
+        }
+    }
+
+    fn apply(&mut self, out: Outcome) {
+        match out {
+            Outcome::Skipped => {}
+            Outcome::Failed { rel, msg } => self.fail(&rel, msg),
+            Outcome::Recovered(inner) => {
+                self.res.recovered += 1;
+                self.apply(*inner);
+            }
+            Outcome::Downloaded {
+                k,
+                rel,
+                file,
+                size,
+                mtime,
+            } => {
+                self.local.insert(
+                    k.clone(),
+                    LocalEntry {
+                        rel: rel.clone(),
+                        is_dir: false,
+                        size,
+                        mtime,
+                        mod_ns: clock::to_ns(mtime),
+                        mod_ms: clock::to_ms(mtime),
+                    },
+                );
+                self.record(&k, &rel, &file);
+                self.res.downloaded += 1;
+                self.emit(Action::Download, &rel, Some(origin(&file)), None);
+            }
+            Outcome::Uploaded {
+                k,
+                l,
+                file: f,
+                parent,
+                is_new,
+                sum,
+            } => {
+                if is_new {
+                    let pk = self.key(parent_rel(&l.rel));
+                    *self.remote_kids.entry(pk).or_insert(0) += 1;
+                }
+                self.remote.insert(
+                    k.clone(),
+                    RemoteEntry {
+                        rel: l.rel.clone(),
+                        file: f.clone(),
+                        parent,
+                    },
+                );
+                if f.md5.as_deref().is_some_and(|m| m != sum) {
+                    // Drive got different bytes (file changed while uploading, or damage).
+                    // Record it so the next run sees a local change and uploads again (SYNC-030).
+                    self.st.entries.insert(
+                        k,
+                        StateEntry {
+                            rel: l.rel.clone(),
+                            id: f.id.clone(),
+                            is_dir: false,
+                            md5: f.md5.clone(),
+                            size: f.size,
+                            remote_mod_ms: f.modified_ms,
+                            local_mod_ns: i64::MIN,
+                            local_size: l.size,
+                        },
+                    );
+                    self.fail(&l.rel, "Drive received different content than this file (it may have changed during upload); will retry");
+                    return;
+                }
+                self.record(&k, &l.rel, &f);
+                self.note_device(&f);
+                self.res.uploaded += 1;
+                self.emit(Action::Upload, &l.rel, Some(self.s.device_name.clone()), None);
+            }
+        }
     }
 
     /// Saves the in-sync state of a file.
@@ -1202,6 +1235,239 @@ impl<R: Remote> Run<'_, R> {
         }
         for p in std::mem::take(&mut self.links).into_values() {
             let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Transfers in progress.
+type Running<'a> = Vec<Pin<Box<dyn Future<Output = (u64, Outcome)> + Send + 'a>>>;
+
+/// A queued transfer.
+#[derive(Debug)]
+enum Job {
+    Upload {
+        k: String,
+        l: LocalEntry,
+        update_id: Option<String>,
+        parent: String,
+    },
+    Download {
+        k: String,
+        re: RemoteEntry,
+        expect: Option<LocalEntry>,
+    },
+    /// Conflict where the local copy is newer: save the Drive copy to recovery, then upload.
+    KeepLocal {
+        k: String,
+        l: LocalEntry,
+        re: RemoteEntry,
+    },
+}
+
+impl Job {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Upload { l, .. } => l.size,
+            Self::Download { re, .. } => re.file.size,
+            Self::KeepLocal { l, re, .. } => l.size.saturating_add(re.file.size),
+        }
+    }
+}
+
+/// The result of one transfer, applied to the run state in [`Run::apply`].
+#[derive(Debug)]
+enum Outcome {
+    Uploaded {
+        k: String,
+        l: LocalEntry,
+        file: RemoteFile,
+        parent: String,
+        is_new: bool,
+        sum: String,
+    },
+    Downloaded {
+        k: String,
+        rel: String,
+        file: RemoteFile,
+        size: u64,
+        mtime: SystemTime,
+    },
+    Recovered(Box<Outcome>),
+    Failed {
+        rel: String,
+        msg: String,
+    },
+    Skipped,
+}
+
+/// What a transfer needs; shared read-only by all transfers of a run.
+struct Ctx<'a, R> {
+    s: &'a Syncer<R>,
+    pair: &'a PairConfig,
+    props: Props,
+    today: chrono::NaiveDate,
+}
+
+impl<R> Ctx<'_, R> {
+    fn abs(&self, rel: &str) -> PathBuf {
+        rel.split('/')
+            .fold(self.pair.local_path.clone(), |p, part| p.join(part))
+    }
+}
+
+fn unchanged(abs: &Path, l: &LocalEntry) -> bool {
+    fs::metadata(abs).is_ok_and(|m| m.len() == l.size && m.modified().is_ok_and(|t| t == l.mtime))
+}
+
+/// Downloads to `<dest>.gdsync-part`, checks the MD5, then renames into place.
+async fn fetch<R: Remote>(cx: &Ctx<'_, R>, re: &RemoteEntry, dest: &Path) -> Result<(), String> {
+    if let Some(dir) = dest.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut tmp_name = dest.as_os_str().to_owned();
+    tmp_name.push(PART_SUFFIX);
+    let tmp = PathBuf::from(tmp_name);
+    if let Err(e) = cx.s.remote.download_to(&re.file.id, &tmp).await {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Some(want) = &re.file.md5 {
+        match file_md5(&tmp) {
+            Ok(got) if &got == want => {}
+            Ok(_) => {
+                let _ = fs::remove_file(&tmp);
+                return Err("downloaded file is damaged (checksum mismatch); will retry".into());
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    set_mtime(dest, re.file.modified_ms);
+    Ok(())
+}
+
+async fn exec_upload<R: Remote>(
+    cx: &Ctx<'_, R>,
+    k: String,
+    l: LocalEntry,
+    update_id: Option<String>,
+    parent: String,
+) -> Outcome {
+    let abs = cx.abs(&l.rel);
+    let sum = match file_md5(&abs) {
+        Ok(s) => s,
+        Err(e) => {
+            return Outcome::Failed {
+                rel: l.rel,
+                msg: e.to_string(),
+            }
+        }
+    };
+    let result = match &update_id {
+        Some(id) => cx.s.remote.update(id, &abs, l.mod_ms, &cx.props).await,
+        None => {
+            cx.s.remote
+                .upload(&parent, base_name(&l.rel), &abs, l.mod_ms, &cx.props)
+                .await
+        }
+    };
+    match result {
+        Ok(file) => Outcome::Uploaded {
+            k,
+            l,
+            file,
+            parent,
+            is_new: update_id.is_none(),
+            sum,
+        },
+        Err(e) => Outcome::Failed {
+            rel: l.rel,
+            msg: e.to_string(),
+        },
+    }
+}
+
+/// Writes the Drive version into the mirror. `expect` is the local file seen in
+/// the scan; if it changed since, the download waits for the next run (SEC-021).
+async fn exec_download<R: Remote>(
+    cx: &Ctx<'_, R>,
+    k: String,
+    re: RemoteEntry,
+    expect: Option<LocalEntry>,
+) -> Outcome {
+    let rel = expect.as_ref().map_or_else(|| re.rel.clone(), |l| l.rel.clone());
+    let abs = cx.abs(&rel);
+    match &expect {
+        Some(l) if !unchanged(&abs, l) => return Outcome::Skipped,
+        None if abs.symlink_metadata().is_ok() => return Outcome::Skipped,
+        _ => {}
+    }
+    if let Err(msg) = fetch(cx, &re, &abs).await {
+        return Outcome::Failed { rel, msg };
+    }
+    match fs::metadata(&abs) {
+        Ok(md) => Outcome::Downloaded {
+            k,
+            rel,
+            file: re.file,
+            size: md.len(),
+            mtime: md.modified().unwrap_or(UNIX_EPOCH),
+        },
+        Err(_) => Outcome::Failed {
+            rel,
+            msg: "file vanished after download".into(),
+        },
+    }
+}
+
+async fn execute<R: Remote>(cx: &Ctx<'_, R>, job: Job) -> Outcome {
+    match job {
+        Job::Upload {
+            k,
+            l,
+            update_id,
+            parent,
+        } => exec_upload(cx, k, l, update_id, parent).await,
+        Job::Download { k, re, expect } => exec_download(cx, k, re, expect).await,
+        Job::KeepLocal { k, l, re } => {
+            let from = origin(&re.file);
+            let dst = recovery_dest(
+                &cx.s.recovery_root,
+                &from,
+                cx.today,
+                synced_at(&re.file),
+                &cx.pair.remote_name,
+                &re.rel,
+            );
+            if let Err(msg) = fetch(cx, &re, &dst).await {
+                return Outcome::Failed { rel: l.rel, msg };
+            }
+            let name = &cx.pair.remote_name;
+            cx.s.emit(
+                name,
+                Action::Recover,
+                &re.rel,
+                Some(from),
+                Some(format!(
+                    "older than this device's copy; saved to {}",
+                    dst.display()
+                )),
+            );
+            cx.s.emit(
+                name,
+                Action::Conflict,
+                &l.rel,
+                Some(cx.s.device_name.clone()),
+                Some("both sides changed; kept this device's newer version".into()),
+            );
+            let out = exec_upload(cx, k, l, Some(re.file.id.clone()), re.parent.clone()).await;
+            Outcome::Recovered(Box::new(out))
         }
     }
 }

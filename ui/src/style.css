@@ -112,3 +112,5 @@ hr { border: none; border-top: 1px solid var(--line); margin: 20px 0; }
 #step-remote .loc-row { padding: 0 24px; }
 .search-row:focus-within { outline: 2px solid var(--focus); }
 .search-row input:focus-visible { outline: none; }
+.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+@media (max-width: 640px) { .two-col { grid-template-columns: 1fr; } }

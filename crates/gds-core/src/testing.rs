@@ -29,6 +29,25 @@ struct Inner {
     wrong_upload_md5: bool,
     corrupt_downloads: bool,
     trash_forbidden: bool,
+    transfer_yields: usize,
+    inflight: usize,
+    max_inflight: usize,
+}
+
+/// A future that is pending `n` times (waking itself) before it completes,
+/// so concurrent transfers really overlap in tests.
+struct YieldTimes(usize);
+
+impl std::future::Future for YieldTimes {
+    type Output = ();
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        if self.0 == 0 {
+            return std::task::Poll::Ready(());
+        }
+        self.0 -= 1;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    }
 }
 
 /// A cheap-to-clone handle to a shared in-memory Drive.
@@ -308,6 +327,28 @@ impl FakeRemote {
         self.inner.lock().unwrap().ops
     }
 
+    /// Makes every upload and download yield `n` times, so parallel transfers overlap.
+    pub fn slow_transfers(&self, n: usize) {
+        self.inner.lock().unwrap().transfer_yields = n;
+    }
+
+    /// Most uploads and downloads that were in progress at the same moment.
+    #[must_use]
+    pub fn max_parallel_transfers(&self) -> usize {
+        self.inner.lock().unwrap().max_inflight
+    }
+
+    async fn transfer_gate(&self) {
+        let n = {
+            let mut g = self.inner.lock().unwrap();
+            g.inflight += 1;
+            g.max_inflight = g.max_inflight.max(g.inflight);
+            g.transfer_yields
+        };
+        YieldTimes(n).await;
+        self.inner.lock().unwrap().inflight -= 1;
+    }
+
     /// Number of `list_children` calls so far.
     #[must_use]
     pub fn list_calls(&self) -> usize {
@@ -385,6 +426,7 @@ impl Remote for FakeRemote {
     }
 
     async fn download_to(&self, id: &str, dest: &Path) -> Result<(), RemoteError> {
+        self.transfer_gate().await;
         let bytes = {
             let mut g = self.inner.lock().unwrap();
             Self::count_op(&mut g)?;
@@ -434,6 +476,7 @@ impl Remote for FakeRemote {
         modified_ms: i64,
         props: &Props,
     ) -> Result<RemoteFile, RemoteError> {
+        self.transfer_gate().await;
         self.put_from_path(None, parent, name, local, modified_ms, props)
     }
 
@@ -444,6 +487,7 @@ impl Remote for FakeRemote {
         modified_ms: i64,
         props: &Props,
     ) -> Result<RemoteFile, RemoteError> {
+        self.transfer_gate().await;
         self.put_from_path(Some(id), "", "", local, modified_ms, props)
     }
 
