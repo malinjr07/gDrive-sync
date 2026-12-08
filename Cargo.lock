@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "gd-sync"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "gds-core",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "gds-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "gds-core",
@@ -1581,7 +1581,7 @@ dependencies = [
 
 [[package]]
 name = "gds-drive"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",

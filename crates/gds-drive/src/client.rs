@@ -382,11 +382,6 @@ impl<T: TokenProvider> DriveClient<T> {
         &self.upload
     }
 
-    /// The Drive v3 API base URL.
-    pub(crate) fn api_base(&self) -> &str {
-        &self.api
-    }
-
     pub(crate) fn url(&self, base: &str, segments: &[&str]) -> Result<url::Url, RemoteError> {
         let mut u = url::Url::parse(base).map_err(io_err)?;
         u.path_segments_mut()
@@ -1129,7 +1124,6 @@ impl<T: TokenProvider + 'static> Remote for DriveClient<T> {
         modified_ms: i64,
         props: &Props,
     ) -> Result<RemoteFile, RemoteError> {
-        let u = self.url(&self.upload, &["files"])?;
         self.upload_metered(parent, name, local, modified_ms, props, &Meter::new())
             .await
     }
@@ -1155,7 +1149,6 @@ impl<T: TokenProvider + 'static> Remote for DriveClient<T> {
         modified_ms: i64,
         props: &Props,
     ) -> Result<RemoteFile, RemoteError> {
-        let u = self.url(&self.upload, &["files", id])?;
         self.update_metered(id, local, modified_ms, props, &Meter::new())
             .await
     }
