@@ -27,6 +27,20 @@ pub struct SettingsInput {
     /// Megabytes in flight for extra small-file transfers (1–4096).
     #[serde(default = "hundred")]
     pub parallel_mb: u32,
+    /// Ownership requests per batch (1–1000).
+    #[serde(default = "thousand")]
+    pub ownership_batch: u32,
+    /// Minutes between ownership batches (1–1440).
+    #[serde(default = "ten")]
+    pub ownership_wait_min: u32,
+}
+
+fn thousand() -> u32 {
+    1000
+}
+
+fn ten() -> u32 {
+    10
 }
 
 fn thirty() -> u32 {
@@ -204,6 +218,8 @@ pub fn apply_settings(cfg: &mut Config, input: SettingsInput, os: Os) -> Result<
     .map_err(|e| e.to_string())?;
     gds_core::config::validate_transfer_limits(input.parallel_files, input.parallel_mb)
         .map_err(|e| e.to_string())?;
+    gds_core::config::validate_ownership_batching(input.ownership_batch, input.ownership_wait_min)
+        .map_err(|e| e.to_string())?;
     for p in &cfg.pairs {
         if overlaps(&input.recovery_path, &p.local_path, os) {
             return Err(format!(
@@ -218,6 +234,8 @@ pub fn apply_settings(cfg: &mut Config, input: SettingsInput, os: Os) -> Result<
     cfg.interval_secs = input.interval_secs;
     cfg.parallel_files = input.parallel_files;
     cfg.parallel_mb = input.parallel_mb;
+    cfg.ownership_batch = input.ownership_batch;
+    cfg.ownership_wait_min = input.ownership_wait_min;
     Ok(())
 }
 

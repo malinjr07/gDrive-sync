@@ -25,7 +25,13 @@ const ACTION_LABELS = {
   resumed: "Mirroring resumed",
 };
 
-const TABS = ["folders", "devices", "activity", "settings"];
+const TABS = ["home", "activity", "folders", "ownership", "conflicts", "devices", "settings"];
+const TAB_LABELS = { home: "Home", activity: "Sync activity", folders: "Folders", ownership: "Ownership", conflicts: "Conflicts", devices: "Devices", settings: "Settings" };
+const TAB_ICONS = { home: "home", activity: "sync", folders: "folder", ownership: "swap", conflicts: "compare", devices: "computer", settings: "gear" };
+// Rows per page in the "Syncing now" list, like Google Drive's.
+const SA_SIZES = [25, 50, 100];
+// Conflicts listed at once on the review screen.
+const MAX_CONFLICT_ROWS = 200;
 
 function el(tag, attrs = {}, ...kids) {
   const e = document.createElement(tag);
@@ -95,6 +101,8 @@ function progressFraction(p) {
 }
 
 export const PAGE_SIZES = [50, 100, 300];
+// Rows in the "transferring now" list before it says "+ N more".
+const MAX_FILE_ROWS = 8;
 
 function field(labelText, input, hint) {
   return el("div", { class: "field" }, el("label", {}, el("span", { class: "label", text: labelText }), input), hint ? el("p", { class: "hint", text: hint }) : null);
@@ -109,7 +117,68 @@ const ICONS = {
   people: "M16 11c1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3 1.34 3 3 3zm-8 0c1.66 0 3-1.34 3-3S9.66 5 8 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5C15 14.17 10.33 13 8 13zm8 0c-.29 0-.62.02-.97.05C16.19 13.89 17 15.02 17 16.5V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z",
   places: "M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z",
   search: "M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z",
+  home: "M12 3 2 12h3v8h6v-6h2v6h6v-8h3L12 3z",
+  sync: "M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z",
+  swap: "M6.99 11 3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z",
+  compare: "M10 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h5v2h2V1h-2v2zm0 15H5l5-6v6zm9-15h-5v2h5v13l-5-6v9h5c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2z",
+  gear: "M19.14 12.94a7.07 7.07 0 0 0 0-1.88l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7 7 0 0 0-1.62-.94l-.36-2.54a.49.49 0 0 0-.49-.42h-3.84a.49.49 0 0 0-.49.42l-.36 2.54a7.3 7.3 0 0 0-1.62.94l-2.39-.96a.5.5 0 0 0-.61.22L2.71 8.84a.49.49 0 0 0 .12.64l2.03 1.58a7.07 7.07 0 0 0 0 1.88l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.12.22.39.3.61.22l2.39-.96c.5.38 1.04.7 1.62.94l.36 2.54c.05.24.25.42.49.42h3.84c.24 0 .44-.18.49-.42l.36-2.54a7.3 7.3 0 0 0 1.62-.94l2.39.96c.22.08.49 0 .61-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z",
+  pause: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zM9 8h2v8H9V8zm4 0h2v8h-2V8z",
+  play: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm-2-3.5 6-4.5-6-4.5v9z",
+  plus: "M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z",
+  openNew: "M19 19H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z",
+  check: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-2 15-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z",
+  warn: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z",
+  up: "M4 12l1.41 1.41L11 7.83V20h2V7.83l5.58 5.59L20 12l-8-8-8 8z",
+  down: "M20 12l-1.41-1.41L13 16.17V4h-2v12.17l-5.58-5.59L4 12l8 8 8-8z",
+  close: "M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z",
+  first: "M18.41 16.59 13.82 12l4.59-4.59L17 6l-6 6 6 6zM6 6h2v12H6z",
+  prev: "M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z",
+  next: "M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z",
+  last: "M5.59 7.41 10.18 12l-4.59 4.59L7 18l6-6-6-6zM16 6h2v12h-2z",
+  file: "M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm4 18H6V4h7v5h5v11z",
+  image: "M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z",
+  video: "M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z",
 };
+
+// Circular progress like Google Drive's: a ring that fills, with an up or down arrow.
+// Built from SVG attributes (not inline styles), so the strict CSP allows it.
+function ring(pct, upload, waiting = false) {
+  const NS = "http://www.w3.org/2000/svg";
+  const C = 2 * Math.PI * 15;
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 36 36");
+  svg.setAttribute("class", `ring${waiting ? " waiting" : ""}${upload ? " up" : " down"}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", waiting ? `${upload ? "Upload" : "Download"} waiting` : `${Math.round(pct)}% ${upload ? "uploaded" : "downloaded"}`);
+  const bg = document.createElementNS(NS, "circle");
+  for (const [k, v] of Object.entries({ cx: 18, cy: 18, r: 15, class: "ring-bg" })) bg.setAttribute(k, String(v));
+  const fg = document.createElementNS(NS, "circle");
+  for (const [k, v] of Object.entries({ cx: 18, cy: 18, r: 15, class: "ring-fg", transform: "rotate(-90 18 18)", "stroke-dasharray": `${((Math.max(0, Math.min(100, pct)) / 100) * C).toFixed(2)} ${C.toFixed(2)}` })) fg.setAttribute(k, String(v));
+  const arrow = document.createElementNS(NS, "path");
+  arrow.setAttribute("d", upload ? "M18 11l-5 5h3.2v8h3.6v-8H23z" : "M18 25l5-5h-3.2v-8h-3.6v8H13z");
+  arrow.setAttribute("class", "ring-arrow");
+  svg.append(bg, fg, arrow);
+  return svg;
+}
+
+function fileIcon(path) {
+  const ext = (path.split(".").pop() || "").toLowerCase();
+  if (["jpg", "jpeg", "png", "gif", "webp", "heic", "bmp", "tif", "tiff", "svg", "raw", "cr2", "nef", "arw"].includes(ext)) return icon("image");
+  if (["mp4", "mov", "mkv", "avi", "webm", "m4v"].includes(ext)) return icon("video");
+  return icon("file");
+}
+
+/** "10 minutes left", from bytes left and bytes per second. */
+export function etaText(bytesLeft, rate) {
+  if (!(rate > 0) || !(bytesLeft > 0)) return "";
+  const secs = bytesLeft / rate;
+  if (secs < 60) return "less than a minute left";
+  const mins = Math.round(secs / 60);
+  if (mins < 60) return `${mins} minute${mins === 1 ? "" : "s"} left`;
+  const hours = Math.round(mins / 6) / 10;
+  if (hours < 48) return `about ${hours % 1 ? hours.toFixed(1) : hours} hour${hours === 1 ? "" : "s"} left`;
+  return `about ${Math.round(hours / 24)} days left`;
+}
 
 function icon(name) {
   const NS = "http://www.w3.org/2000/svg";
@@ -132,9 +201,42 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   const add = { source: "all", stack: [], chosen: null, step: 1, relocate: null };
 
   // ---------- static layout ----------
+  // ---------- top bar (like Google Drive: search, pause, settings, account) ----------
   const account = el("span", { id: "account", class: "muted" });
   const syncNowBtn = el("button", { id: "sync-now", class: "btn", hidden: true, onclick: () => run(api.syncNow) }, "Sync now");
-  const header = el("header", { class: "top" }, el("div", { class: "brand" }, "GD Sync ", el("span", { id: "version", class: "muted" })), el("div", { class: "top-right" }, account, syncNowBtn));
+  const searchInput2 = el("input", { id: "global-search", type: "search", placeholder: "Search in GD Sync", "aria-label": "Search in GD Sync", oninput: () => applySearch() });
+  const topSearch = el("div", { class: "top-search", role: "search" }, icon("search"), searchInput2);
+  const pauseBtn = el("button", { id: "pause-all", class: "icon-btn", "aria-label": "Pause syncing", title: "Pause syncing", onclick: () => togglePauseAll() }, icon("pause"));
+  const gearBtn = el("button", { id: "open-settings", class: "icon-btn", "aria-label": "Settings", title: "Settings", onclick: () => showTab("settings") }, icon("gear"));
+  const avatarBtn = el("button", { id: "avatar", class: "avatar", "aria-label": "Google account", "aria-haspopup": "dialog", "aria-expanded": "false", onclick: () => toggleAccountMenu() }, "?");
+  const menuHello = el("div", { id: "menu-hello", class: "menu-hello" });
+  const storageText = el("span", { id: "storage-text" });
+  const storageBar = el("progress", { id: "storage-bar", max: "100", value: "0", "aria-label": "Google storage used" });
+  const accountMenu = el(
+    "div",
+    { id: "account-menu", class: "account-menu", role: "group", "aria-label": "Account", hidden: true },
+    el("button", { class: "icon-btn menu-close", "aria-label": "Close", onclick: () => toggleAccountMenu(false) }, icon("close")),
+    el("div", { id: "menu-avatar", class: "avatar big", "aria-hidden": "true" }),
+    menuHello,
+    account,
+    el("div", { class: "menu-storage" }, el("div", { class: "inline" }, storageText, el("button", { id: "manage-storage", class: "btn text", onclick: () => run(api.openStorage) }, "Manage storage")), storageBar),
+    el(
+      "div",
+      { class: "menu-actions" },
+      syncNowBtn,
+      el("button", { id: "logout", class: "btn", onclick: logout }, "Sign out"),
+      el("button", { id: "quit", class: "btn danger", onclick: quit }, "Quit GD Sync"),
+    ),
+  );
+  const topRight = el("div", { class: "top-right" }, pauseBtn, gearBtn, avatarBtn);
+  const header = el(
+    "header",
+    { class: "top" },
+    el("div", { class: "brand" }, el("span", { class: "logo", "aria-hidden": "true" }, icon("sync")), "GD Sync ", el("span", { id: "version", class: "muted" })),
+    topSearch,
+    topRight,
+    accountMenu,
+  );
 
   const loginMsg = el("p", { id: "login-msg", class: "muted", role: "status" });
   const noClient = el("p", {
@@ -155,16 +257,29 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     noClient,
   );
 
+  const conflictBadge = el("span", { id: "conflict-badge", class: "tab-badge", hidden: true });
   const tabButtons = TABS.map((t) =>
-    el("button", { class: "tab", role: "tab", "data-tab": t, "aria-selected": t === "folders" ? "true" : "false", "aria-controls": `tab-${t}`, onclick: () => showTab(t) }, t[0].toUpperCase() + t.slice(1)),
+    el(
+      "button",
+      { class: "tab", role: "tab", "data-tab": t, "aria-selected": t === "home" ? "true" : "false", "aria-controls": `tab-${t}`, onclick: () => showTab(t) },
+      icon(TAB_ICONS[t]),
+      el("span", { class: "tab-label", text: TAB_LABELS[t] }),
+      t === "conflicts" ? conflictBadge : null,
+    ),
   );
-  const tablist = el("nav", { class: "tabs", role: "tablist", "aria-label": "Sections" }, tabButtons);
+  const tablist = el("nav", { class: "tabs", role: "tablist", "aria-label": "Sections", "aria-orientation": "vertical" }, tabButtons);
+  const sidebar = el(
+    "aside",
+    { class: "side" },
+    el("button", { id: "add-pair", class: "fab", onclick: () => openAdd() }, icon("plus"), el("span", { text: "Add folder" })),
+    tablist,
+  );
 
   const pairsBox = el("div", { id: "pairs" });
   const foldersTab = el(
     "section",
-    { id: "tab-folders", role: "tabpanel" },
-    el("div", { class: "row-between" }, el("h2", { text: "Mirrored folders" }), el("button", { id: "add-pair", class: "btn primary", onclick: () => openAdd() }, "Add folder")),
+    { id: "tab-folders", role: "tabpanel", hidden: true },
+    el("div", { class: "row-between" }, el("h2", { text: "Mirrored folders" })),
     el("p", { class: "muted", text: "Each Google Drive folder is mirrored to a folder on this computer. Mirror the same Drive folder on your other computers to keep them all in step." }),
     pairsBox,
   );
@@ -195,10 +310,35 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     pageInfo,
     el("div", { class: "inline" }, prevBtn, nextBtn),
   );
+  // "Syncing now": every file moving or waiting, like Drive's Sync activity (UI-020).
+  const saStatus = el("div", { class: "status-head" });
+  const saBody = el("tbody", { id: "sa-rows" });
+  const sa = { page: 0, size: SA_SIZES[0] };
+  const saSize = el(
+    "select",
+    { id: "sa-size", "aria-label": "Rows per page", onchange: () => { sa.size = Number(saSize.value); sa.page = 0; renderSyncList(); } },
+    ...SA_SIZES.map((n) => el("option", { value: String(n), selected: n === sa.size }, String(n))),
+  );
+  const saInfo = el("span", { id: "sa-info", class: "muted" });
+  const saBtn = (id, name, label, fn) => el("button", { id, class: "icon-btn", "aria-label": label, title: label, onclick: () => { fn(); renderSyncList(); } }, icon(name));
+  const saFirst = saBtn("sa-first", "first", "First page", () => (sa.page = 0));
+  const saPrev = saBtn("sa-prev", "prev", "Previous page", () => (sa.page = Math.max(0, sa.page - 1)));
+  const saNext = saBtn("sa-next", "next", "Next page", () => (sa.page += 1));
+  const saLast = saBtn("sa-last", "last", "Last page", () => (sa.page = Number.MAX_SAFE_INTEGER));
+  const saTable = el(
+    "table",
+    { class: "grid drive-table", id: "sa-table" },
+    el("thead", {}, el("tr", {}, el("th", { text: "Name" }), el("th", { class: "num", text: "File size" }), el("th", { class: "num", text: "Status" }))),
+    saBody,
+  );
+  const saPager = el("div", { class: "pager drive-pager" }, el("label", { class: "inline" }, el("span", { class: "muted", text: "Rows per page" }), saSize), saInfo, el("div", { class: "inline" }, saFirst, saPrev, saNext, saLast));
+  const saEmpty = el("p", { id: "sa-empty", class: "muted", text: "Nothing is uploading or downloading right now." });
+
   const activityTab = el(
     "section",
     { id: "tab-activity", role: "tabpanel", hidden: true },
-    el("h2", { text: "Activity" }),
+    el("div", { class: "card wide" }, saStatus, saTable, saEmpty, saPager),
+    el("h2", { class: "section-title", text: "History" }),
     el("table", { class: "grid" }, el("thead", {}, el("tr", {}, ...["Time", "Folder", "What happened", "File", "From device"].map((h) => el("th", { text: h })))), eventsBody),
     pager,
   );
@@ -209,12 +349,14 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   const sInterval = el("input", { id: "s-interval", type: "number", min: "10", max: "3600" });
   const sParFiles = el("input", { id: "s-par-files", type: "number", min: "1", max: "100" });
   const sParMb = el("input", { id: "s-par-mb", type: "number", min: "1", max: "4096" });
+  const sOwnBatch = el("input", { id: "s-own-batch", type: "number", min: "1", max: "1000" });
+  const sOwnWait = el("input", { id: "s-own-wait", type: "number", min: "1", max: "1440" });
   const sAutostart = el("input", { id: "s-autostart", type: "checkbox" });
   const settingsMsg = el("span", { id: "settings-msg", class: "muted", role: "status" });
   const settingsTab = el(
     "section",
     { id: "tab-settings", role: "tabpanel", hidden: true },
-    el("h2", { text: "Settings" }),
+    el("h2", { text: "Preferences" }),
     field("This device's name", sDevice, "Shown on other devices and used in recovery folder names."),
     el(
       "div",
@@ -237,20 +379,99 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
       field("…or up to this much data at once (MB)", sParMb),
     ),
     el("p", { class: "hint", text: "Uploads and downloads run in parallel: always this many files at once, and more small files while the data in flight stays under the MB limit (whichever allows more). At most 100 at once." }),
+    el("div", { class: "two-col" }, field("Ownership requests per batch", sOwnBatch), field("Minutes between batches", sOwnWait)),
+    el("p", {
+      class: "hint",
+      text: "Each ownership request is one change and one email in Google Drive. Google limits how much one account can share, so GD Sync works in batches (at most 1000). If Google still says the limit was reached, it waits an hour and carries on.",
+    }),
     el("label", { class: "check" }, sAutostart, " Start GD Sync when I log in (it runs in the system tray)"),
     el("div", { class: "inline" }, el("button", { id: "save-settings", class: "btn primary", onclick: saveSettings }, "Save settings"), settingsMsg),
-    el("hr"),
-    el(
-      "div",
-      { class: "inline" },
-      el("button", { id: "logout", class: "btn", onclick: logout }, "Sign out of Google"),
-      el("button", { id: "quit", class: "btn danger", onclick: quit }, "Quit GD Sync"),
-    ),
+    el("p", { class: "hint", text: "Sign out and Quit are in the account menu (your picture, top right)." }),
   );
 
   // Shown on every tab while a mirrored folder has gone missing (PAIR-009).
   const attention = el("button", { id: "attention", class: "attention", type: "button", hidden: true, onclick: () => showTab("folders") });
-  const appBox = el("div", { id: "app", hidden: true }, attention, tablist, foldersTab, devicesTab, activityTab, settingsTab);
+  // Conflict review (UI-019).
+  const conflictsBox = el("div", { id: "conflicts" });
+  const conflictsTab = el(
+    "section",
+    { id: "tab-conflicts", role: "tabpanel", hidden: true },
+    el(
+      "div",
+      { class: "row-between" },
+      el("h2", { text: "Conflicts" }),
+      el("button", { id: "keep-all-newer", class: "btn", onclick: () => keepAllNewer() }, "Keep the newer version of all"),
+    ),
+    el("p", {
+      class: "muted",
+      text: "These files were changed on two computers before they could sync. GD Sync kept the newer version and saved the older one in the recovery folder. Choose what to keep: the version you drop is deleted from the recovery folder, and the version you keep syncs everywhere.",
+    }),
+    conflictsBox,
+  );
+  // Ownership transfer (v0.2.0, OWN-015).
+  const ownIntro = el("p", { id: "own-intro", class: "muted" });
+  const incomingBox = el("div", { id: "incoming" });
+  const jobsBox = el("div", { id: "own-jobs" });
+  const ownershipTab = el(
+    "section",
+    { id: "tab-ownership", role: "tabpanel", hidden: true },
+    el("h2", { text: "Ownership" }),
+    ownIntro,
+    el(
+      "div",
+      { class: "card" },
+      el("h3", { text: "Give a folder to someone" }),
+      el("p", { class: "muted", text: "They get an email and can accept in GD Sync or in Google Drive. Nothing moves until they accept." }),
+      el("button", { id: "own-give", class: "btn primary", onclick: () => openAdd(null, "transfer") }, "Choose a folder…"),
+    ),
+    el(
+      "div",
+      { class: "card" },
+      el("div", { class: "row-between" }, el("h3", { text: "Offered to you" }), el("button", { id: "own-check", class: "btn small", onclick: () => refreshIncoming() }, "Check again")),
+      incomingBox,
+    ),
+    el("h3", { text: "Transfers" }),
+    jobsBox,
+  );
+
+  // A small "choose one" dialog for the ownership confirmations.
+  const choiceTitle = el("h2", { id: "choice-title", class: "dlg-title" });
+  const choiceBody = el("div", { id: "choice-body" });
+  const choiceButtons = el("div", { id: "choice-buttons", class: "choice-buttons" });
+  const choiceError = el("p", { id: "choice-error", class: "err", role: "alert" });
+  const choiceDialog = el(
+    "div",
+    { id: "choice-dialog", class: "modal", role: "dialog", "aria-modal": "true", "aria-labelledby": "choice-title", hidden: true },
+    el("div", { class: "dlg" }, choiceTitle, choiceBody, choiceError, choiceButtons),
+  );
+
+  // ---------- Home (UI-020): status, files moving now, what needs attention ----------
+  const homeStatus = el("div", { class: "status-head" });
+  const homeFiles = el("ul", { id: "home-files", class: "home-files" });
+  const homeViewAll = el("button", { id: "home-view-all", class: "btn tonal", onclick: () => showTab("activity") }, "View all");
+  const homeAttention = el("div", { id: "home-attention" });
+  const homeTab = el(
+    "section",
+    { id: "tab-home", role: "tabpanel", class: "home" },
+    el("div", { class: "card home-main" }, homeStatus, homeFiles, homeViewAll),
+    el(
+      "div",
+      { class: "home-side" },
+      el("div", { class: "card" }, homeAttention),
+      el(
+        "div",
+        { class: "quick-links" },
+        el("h3", { text: "Quick links" }),
+        el("button", { id: "ql-add", class: "chip", onclick: () => openAdd() }, icon("plus"), "Add a folder to sync"),
+        el("button", { id: "ql-drive", class: "chip", onclick: () => run(() => api.openDrive()) }, icon("openNew"), "Open Drive web"),
+        el("button", { id: "ql-give", class: "chip", onclick: () => showTab("ownership") }, icon("swap"), "Give a folder to someone"),
+        el("button", { id: "ql-settings", class: "chip", onclick: () => showTab("settings") }, icon("gear"), "Preferences"),
+      ),
+    ),
+  );
+
+  const content = el("div", { class: "content" }, attention, homeTab, activityTab, foldersTab, ownershipTab, conflictsTab, devicesTab, settingsTab);
+  const appBox = el("div", { id: "app", class: "layout", hidden: true }, sidebar, content);
 
   // ---------- add-folder dialog (styled after Google Drive's "Move" dialog) ----------
   const PLACES = [
@@ -323,7 +544,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     ),
   );
 
-  root.replaceChildren(header, el("main", {}, signin, appBox), addDialog);
+  root.replaceChildren(header, el("main", {}, signin, appBox), addDialog, choiceDialog);
 
   // ---------- behaviour ----------
   async function run(fn) {
@@ -351,6 +572,11 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     account.textContent = state.signed_in ? `${state.email || "Signed in"} · ${state.device.name}` : "";
     renderPairs();
     renderAttention();
+    renderConflictBadge();
+    if (!ownershipTab.hidden) await refreshOwnership();
+    renderTopBar();
+    renderHome();
+    renderSyncList();
     renderDevices();
     if (!settingsLoaded && state.signed_in) {
       settingsLoaded = true;
@@ -360,18 +586,21 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
       sInterval.value = String(state.settings.interval_secs);
       sParFiles.value = String(state.settings.parallel_files ?? 30);
       sParMb.value = String(state.settings.parallel_mb ?? 100);
+      sOwnBatch.value = String(state.settings.ownership_batch ?? 1000);
+      sOwnWait.value = String(state.settings.ownership_wait_min ?? 10);
       sAutostart.checked = !!state.settings.autostart;
     }
     if (!activityTab.hidden) await refreshActivity();
   }
 
   function renderPairs() {
+    const text = q();
     if (!state.pairs.length) {
       pairsBox.replaceChildren(el("div", { class: "card muted", text: "No folders yet. Click Add folder to mirror a Google Drive folder to this computer." }));
       return;
     }
     pairsBox.replaceChildren(
-      ...state.pairs.map((p) => {
+      ...state.pairs.filter((p) => !text || `${p.remote_name} ${p.local_path} ${(p.remote_path || []).join(" ")}`.toLowerCase().includes(text)).map((p) => {
         const st = p.status || {};
         const last = st.last || {};
         const parts = [];
@@ -500,6 +729,490 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     openAdd(p);
   }
 
+  // ---------- ownership ----------
+  /** Shows the choice dialog; resolves with the chosen value, or null if cancelled. */
+  function choose({ title, body, choices, onChoose }) {
+    return new Promise((resolve) => {
+      choiceTitle.textContent = title;
+      choiceBody.replaceChildren(...body);
+      choiceError.textContent = "";
+      const close = (v) => {
+        choiceDialog.hidden = true;
+        resolve(v);
+      };
+      choiceButtons.replaceChildren(
+        el("button", { class: "btn text", "data-choice": "cancel", onclick: () => close(null) }, "Cancel"),
+        ...choices.map((c) =>
+          el(
+            "button",
+            {
+              class: c.primary ? "btn pill" : "btn",
+              "data-choice": c.value,
+              onclick: async () => {
+                if (!onChoose) return close(c.value);
+                for (const b of choiceButtons.querySelectorAll("button")) b.disabled = true;
+                try {
+                  await onChoose(c.value);
+                  close(c.value);
+                } catch (e) {
+                  choiceError.textContent = message(e);
+                } finally {
+                  for (const b of choiceButtons.querySelectorAll("button")) b.disabled = false;
+                }
+              },
+            },
+            c.label,
+          ),
+        ),
+      );
+      choiceDialog.hidden = false;
+    });
+  }
+
+  const SCOPE_CHOICES = [
+    { value: "folder_only", label: "This folder only" },
+    { value: "everything", label: "Folder and everything inside", primary: true },
+  ];
+
+  async function giveFolder(folder) {
+    const email = el("input", { id: "own-email", type: "email", autocomplete: "off", placeholder: "name@gmail.com", "aria-label": "New owner's Google email" });
+    const done = await choose({
+      title: `Give "${folder.name}" to someone`,
+      body: [
+        field("New owner's Google email", email),
+        el("p", { text: "Transfer ownership of the folder only, or of the folder and all its subfolders and files?" }),
+        el("p", {
+          class: "hint",
+          text: `Google moves ownership one item at a time and the new owner accepts each one. GD Sync sends the requests in batches of ${own.batch}, waiting ${own.wait_min} minutes between batches. Items in the folder that you don't own are left out.`,
+        }),
+      ],
+      choices: SCOPE_CHOICES,
+      onChoose: (scope) => api.startTransfer(folder.id, email.value.trim(), scope),
+    });
+    if (done) {
+      await showTab("ownership");
+    }
+  }
+
+  async function acceptOffer(o) {
+    const done = await choose({
+      title: `Accept "${o.name}"${o.from ? ` from ${o.from}` : ""}`,
+      body: [
+        el("p", { text: "Accept ownership of this folder only, or of the folder and all its subfolders and files?" }),
+        el("p", {
+          class: "hint",
+          text: `You become the owner and the files count against your Google storage. GD Sync accepts in batches of ${own.batch}, waiting ${own.wait_min} minutes between batches.`,
+        }),
+      ],
+      choices: SCOPE_CHOICES,
+      onChoose: (scope) => api.acceptTransfer(o.id, scope, o.from || null),
+    });
+    if (done) await refreshOwnership();
+  }
+
+  let own = { jobs: [], batch: 1000, wait_min: 10 };
+
+  async function refreshOwnership() {
+    try {
+      own = await api.getOwnership();
+    } catch {
+      return;
+    }
+    ownIntro.textContent = `Google transfers ownership one file at a time: giving away a folder doesn't give away what's inside it. GD Sync handles every item for you, ${own.batch} at a time with a ${own.wait_min}-minute wait in between, so Google's sharing limits aren't hit. Change this in Settings.`;
+    if (!own.jobs.length) {
+      jobsBox.replaceChildren(el("p", { class: "muted", text: "No transfers yet." }));
+      return;
+    }
+    jobsBox.replaceChildren(...own.jobs.map(jobCard));
+  }
+
+  async function refreshIncoming() {
+    incomingBox.replaceChildren(el("p", { class: "muted", text: "Checking…" }));
+    let list;
+    try {
+      list = await api.listIncoming();
+    } catch (e) {
+      incomingBox.replaceChildren(el("p", { class: "pair-err", role: "alert", text: message(e) }));
+      return;
+    }
+    if (!list.length) {
+      incomingBox.replaceChildren(el("p", { class: "muted", text: "Nothing is waiting for you." }));
+      return;
+    }
+    incomingBox.replaceChildren(
+      ...list.map((o) =>
+        el(
+          "div",
+          { class: "offer", "data-offer": o.id },
+          el("div", {}, el("div", { class: "pair-name", text: o.name }), el("div", { class: "muted", text: o.from ? `From ${o.from}` : "Shared with you" })),
+          el("button", { class: "btn small primary", "data-action": "accept", onclick: () => acceptOffer(o) }, "Accept…"),
+        ),
+      ),
+    );
+  }
+
+  const STATUS_TEXT = { scanning: "Finding items", running: "Working", waiting: "Waiting", paused: "Paused", done: "Done", failed: "Stopped", cancelled: "Cancelled" };
+
+  function jobLine(j) {
+    const n = (x) => Number(x || 0).toLocaleString();
+    const verb = j.direction === "send" ? "requests sent" : "accepted";
+    switch (j.status) {
+      case "scanning":
+        return `Finding items in the folder… ${n(j.found)} so far`;
+      case "running":
+        return `${n(j.done)} of ${n(j.done + j.failed + j.left)} ${verb}`;
+      case "waiting": {
+        const at = j.next_at_ms ? new Date(j.next_at_ms) : null;
+        const mins = at ? Math.max(0, Math.ceil((j.next_at_ms - Date.now()) / 60000)) : 0;
+        return `${n(j.done)} of ${n(j.done + j.failed + j.left)} ${verb} · next batch ${at ? `at ${at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} (in ${mins} min)` : "soon"}`;
+      }
+      case "done":
+        return `${n(j.done)} ${verb}${j.skipped ? ` · ${n(j.skipped)} left out` : ""}${j.failed ? ` · ${n(j.failed)} failed` : ""}`;
+      default:
+        return `${n(j.done)} ${verb} · ${n(j.left)} left`;
+    }
+  }
+
+  function jobCard(j) {
+    const total = j.done + j.failed + j.left;
+    const active = ["scanning", "running", "waiting"].includes(j.status);
+    const title = j.direction === "send" ? `Giving "${j.root_name}" to ${j.email}` : `Accepting "${j.root_name}"${j.email ? ` from ${j.email}` : ""}`;
+    const act = (action, label, cls = "btn small") =>
+      el("button", { class: cls, "data-action": action, onclick: () => run(() => api.ownershipJobAction(j.id, action)).then(refreshOwnership) }, label);
+    return el(
+      "div",
+      { class: "card job", "data-job": j.id, "data-status": j.status },
+      el(
+        "div",
+        { class: "pair-head" },
+        el("div", {}, el("div", { class: "pair-name", text: title }), el("div", { class: "muted", text: j.scope === "everything" ? "Folder and everything inside" : "This folder only" })),
+        el("span", { class: `badge ${j.status}`, text: STATUS_TEXT[j.status] || j.status }),
+      ),
+      el("div", { class: "pair-progress-text", text: jobLine(j) }),
+      total > 0 && j.status !== "scanning" ? el("progress", { max: String(total), value: String(j.done + j.failed), "aria-label": "Transfer progress" }) : null,
+      j.last_error ? el("div", { class: j.status === "failed" ? "pair-err" : "muted", role: "status", text: j.last_error }) : null,
+      j.failures?.length
+        ? el(
+            "details",
+            {},
+            el("summary", { text: `${j.failed} item${j.failed === 1 ? "" : "s"} could not be handled` }),
+            el("ul", {}, ...j.failures.map((f) => el("li", { text: `${f.name}: ${f.reason}` }))),
+          )
+        : null,
+      el(
+        "div",
+        { class: "pair-actions" },
+        active ? act("pause", "Pause") : null,
+        j.status === "paused" ? act("resume", "Resume", "btn small primary") : null,
+        active || j.status === "paused" ? act("cancel", "Cancel", "btn small danger") : null,
+        !active ? act("remove", "Remove from list") : null,
+      ),
+    );
+  }
+
+  // ---------- top bar, Home and Sync activity (UI-020) ----------
+  /** The search text, lower-cased ("" when empty). */
+  function q() {
+    return searchInput2.value.trim().toLowerCase();
+  }
+
+  function applySearch() {
+    renderPairs();
+    renderSyncList();
+    filterHistory();
+    if (q() && homeTab.hidden === false) showTab("activity");
+  }
+
+  function filterHistory() {
+    const text = q();
+    for (const tr of eventsBody.querySelectorAll("tr")) tr.hidden = !!text && !tr.textContent.toLowerCase().includes(text);
+  }
+
+  function renderTopBar() {
+    const on = !!state.signed_in;
+    topSearch.hidden = !on;
+    topRight.hidden = !on;
+    if (!on) accountMenu.hidden = true;
+    const letter = (state.email || "?").trim()[0] || "?";
+    avatarBtn.textContent = letter.toUpperCase();
+    root.querySelector("#menu-avatar").textContent = letter.toUpperCase();
+    pauseBtn.replaceChildren(icon(state.paused ? "play" : "pause"));
+    const label = state.paused ? "Resume syncing" : "Pause syncing";
+    pauseBtn.setAttribute("aria-label", label);
+    pauseBtn.title = label;
+    pauseBtn.setAttribute("aria-pressed", state.paused ? "true" : "false");
+  }
+
+  async function togglePauseAll() {
+    await run(() => api.setPaused(!state.paused));
+  }
+
+  async function toggleAccountMenu(open = accountMenu.hidden) {
+    accountMenu.hidden = !open;
+    avatarBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    if (!open) return;
+    menuHello.textContent = "Hi!";
+    storageText.textContent = "";
+    try {
+      const a = await api.getAccount();
+      menuHello.textContent = a.name ? `Hi, ${a.name}!` : "Hi!";
+      if (a.storage) {
+        const { usage, limit } = a.storage;
+        const pct = limit ? Math.min(100, Math.round((usage / limit) * 100)) : 0;
+        storageText.textContent = limit ? `${pct}% of ${fmtBytes(limit)} used` : `${fmtBytes(usage)} used`;
+        storageBar.value = pct;
+        storageBar.hidden = !limit;
+      }
+    } catch {
+      // The menu still works without the name and storage.
+    }
+  }
+
+  // Bytes moved over time, for "10 minutes left".
+  const samples = [];
+  const RATE_WINDOW_MS = 30_000;
+
+  /** Everything moving or waiting, across all folders. */
+  function overall() {
+    const out = { syncing: false, files: [], queued: [], left: 0, bytesLeft: 0, bytesDone: 0, stageText: "", errors: [] };
+    for (const p of state?.pairs || []) {
+      const st = p.status || {};
+      if (p.missing) out.errors.push({ pair: p, text: `${p.remote_name}: the folder is missing` });
+      else if (st.state === "error" && st.last_error) out.errors.push({ pair: p, text: `${p.remote_name}: ${st.last_error}` });
+      if (st.state !== "syncing") continue;
+      out.syncing = true;
+      const pr = st.progress;
+      if (!pr) continue;
+      if (pr.stage === "transferring") {
+        for (const f of pr.files || []) out.files.push({ ...f, pair: p });
+        for (const f of pr.queued || []) out.queued.push({ ...f, pair: p, waiting: true });
+        out.left += Math.max(0, (pr.total || 0) - (pr.done || 0));
+        out.bytesLeft += Math.max(0, (pr.bytes_total || 0) - (pr.bytes_done || 0));
+        out.bytesDone += pr.bytes_done || 0;
+      } else if (!out.stageText) {
+        out.stageText = progressText(pr);
+      }
+    }
+    return out;
+  }
+
+  function rate(o) {
+    const now = Date.now();
+    if (samples.length && o.bytesDone < samples[samples.length - 1].b) samples.length = 0; // a new run started
+    samples.push({ t: now, b: o.bytesDone });
+    while (samples.length > 2 && now - samples[0].t > RATE_WINDOW_MS) samples.shift();
+    const first = samples[0];
+    const last = samples[samples.length - 1];
+    return last.t > first.t ? ((last.b - first.b) * 1000) / (last.t - first.t) : 0;
+  }
+
+  /** Big status line: icon, "Syncing…", "2,113 files, 10 minutes left". */
+  function statusBlock(o, target) {
+    const n = (x) => Number(x || 0).toLocaleString();
+    let title;
+    let sub;
+    let ico;
+    if (state.paused) {
+      [title, sub, ico] = ["Paused", "Syncing is paused. Click the play button at the top to resume.", "pause"];
+    } else if (o.syncing) {
+      const eta = etaText(o.bytesLeft, rate(o));
+      title = "Syncing…";
+      ico = "sync";
+      sub = o.left ? `${n(o.left)} file${o.left === 1 ? "" : "s"}${eta ? `, ${eta}` : ""}` : o.stageText || "Checking for changes…";
+    } else {
+      const last = Math.max(0, ...(state.pairs || []).map((p) => p.status?.last_sync_ms || 0));
+      title = state.pairs?.length ? "Up to date" : "Nothing to sync yet";
+      ico = "check";
+      sub = state.pairs?.length ? (last ? `Last synced ${ago(last)}` : "Waiting for the first sync") : "Add a Google Drive folder to start.";
+    }
+    const head = el(
+      "div",
+      { class: `status-line ${ico}` },
+      el("span", { class: `status-ico${ico === "sync" ? " spin" : ""}` }, icon(ico)),
+      el("div", {}, el("div", { class: "status-title", text: title }), el("div", { class: "status-sub", text: sub })),
+    );
+    const errs = o.errors.length;
+    const banner = errs
+      ? el(
+          "button",
+          { class: "banner-warn", "data-action": "view-errors", onclick: () => showTab("folders") },
+          el("span", { class: "inline" }, icon("warn"), `${errs} error${errs === 1 ? "" : "s"}`),
+          el("span", { class: "banner-link", text: "View" }),
+        )
+      : null;
+    target.replaceChildren(head, banner);
+  }
+
+  function fileSub(f) {
+    if (f.waiting) return `${f.upload ? "Upload" : "Download"} will begin shortly`;
+    const pct = f.total ? Math.min(100, Math.floor((f.done / f.total) * 100)) : 0;
+    return `${fmtBytes(f.total)}, ${pct}% ${f.upload ? "uploaded" : "downloaded"}`;
+  }
+
+  function nameCell(f) {
+    const slash = f.path.lastIndexOf("/");
+    const name = slash >= 0 ? f.path.slice(slash + 1) : f.path;
+    return el("div", { class: "fname" }, fileIcon(f.path), el("div", {}, el("div", { class: "fname-main", text: name, title: `${f.pair.remote_name}/${f.path}` }), el("div", { class: "fname-sub", text: fileSub(f) })));
+  }
+
+  function renderHome() {
+    if (!state?.signed_in) return;
+    const o = overall();
+    statusBlock(o, homeStatus);
+    const top = o.files.slice(0, 3);
+    homeFiles.replaceChildren(
+      ...top.map((f) =>
+        el("li", { class: "home-file", "data-xfer": f.path }, nameCell(f), ring(f.total ? (f.done / f.total) * 100 : 0, f.upload)),
+      ),
+    );
+    homeFiles.hidden = top.length === 0;
+    homeViewAll.hidden = o.files.length + o.queued.length === 0;
+    // Things that need attention, like Drive's "You're all caught up!".
+    const items = [];
+    for (const p of state.pairs || []) {
+      if (p.missing) items.push({ text: `"${p.remote_name}" is missing and paused`, act: "Choose what to do", go: "folders" });
+    }
+    if (state.conflicts) items.push({ text: `${state.conflicts} conflict${state.conflicts === 1 ? "" : "s"} to review`, act: "Review", go: "conflicts" });
+    for (const e of o.errors.filter((x) => !x.pair.missing)) items.push({ text: e.text, act: "View", go: "folders" });
+    if (!items.length) {
+      homeAttention.replaceChildren(
+        el("div", { class: "caught-up" }, el("div", {}, el("h3", { text: "You're all caught up!" }), el("p", { class: "muted", text: "Things that need your attention will show up here." })), el("span", { class: "caught-up-art", "aria-hidden": "true" }, icon("check"))),
+      );
+      return;
+    }
+    homeAttention.replaceChildren(
+      el("h3", { text: "Needs your attention" }),
+      el("ul", { class: "attention-list" }, ...items.map((it) => el("li", {}, el("span", { text: it.text }), el("button", { class: "btn text", onclick: () => showTab(it.go) }, it.act)))),
+    );
+  }
+
+  function renderSyncList() {
+    if (!state?.signed_in) return;
+    const o = overall();
+    statusBlock(o, saStatus);
+    const text = q();
+    const rows = [...o.files, ...o.queued].filter((f) => !text || f.path.toLowerCase().includes(text));
+    const pages = Math.max(1, Math.ceil(rows.length / sa.size));
+    sa.page = Math.min(sa.page, pages - 1);
+    const from = sa.page * sa.size;
+    const shown = rows.slice(from, from + sa.size);
+    saBody.replaceChildren(
+      ...shown.map((f) =>
+        el(
+          "tr",
+          { "data-xfer": f.path, class: f.waiting ? "waiting" : "" },
+          el("td", {}, nameCell(f)),
+          el("td", { class: "num", text: fmtBytes(f.total) }),
+          el("td", { class: "num" }, ring(f.waiting || !f.total ? 0 : (f.done / f.total) * 100, f.upload, f.waiting)),
+        ),
+      ),
+    );
+    saTable.hidden = rows.length === 0;
+    saPager.hidden = rows.length === 0;
+    saEmpty.hidden = rows.length > 0;
+    saInfo.textContent = rows.length ? `${from + 1}–${from + shown.length} of ${rows.length}` : "";
+    saFirst.disabled = saPrev.disabled = sa.page === 0;
+    saNext.disabled = saLast.disabled = sa.page >= pages - 1;
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !accountMenu.hidden) toggleAccountMenu(false);
+  });
+
+  function renderConflictBadge() {
+    const n = Number(state.conflicts || 0);
+    conflictBadge.hidden = n === 0;
+    conflictBadge.textContent = String(n);
+    conflictBadge.setAttribute("aria-label", `${n} to review`);
+  }
+
+  async function refreshConflicts() {
+    let list;
+    try {
+      list = await api.getConflicts();
+    } catch (e) {
+      conflictsBox.replaceChildren(el("p", { class: "pair-err", role: "alert", text: message(e) }));
+      return;
+    }
+    $keepAll().disabled = list.length === 0;
+    if (!list.length) {
+      conflictsBox.replaceChildren(el("div", { class: "card center muted", text: "No conflicts to review. When the same file changes on two computers, it shows up here." }));
+      return;
+    }
+    const shown = list.slice(0, MAX_CONFLICT_ROWS);
+    conflictsBox.replaceChildren(
+      ...shown.map(conflictCard),
+      list.length > shown.length ? el("p", { class: "muted", text: `Showing ${shown.length} of ${list.length}. Resolve these to see the rest.` }) : null,
+    );
+  }
+
+  function $keepAll() {
+    return conflictsTab.querySelector("#keep-all-newer");
+  }
+
+  function versionBox(label, from, f, which, id) {
+    return el(
+      "div",
+      { class: `version ${which}` },
+      el("div", { class: "version-label", text: label }),
+      el("div", { class: "muted", text: from ? `From ${from}` : "From an unknown computer" }),
+      f
+        ? el("div", { text: `${fmtBytes(f.size)} · changed ${new Date(f.modified_ms).toLocaleString()}` })
+        : el("div", { class: "muted", text: "Not there anymore" }),
+      f ? el("button", { class: "btn small", "data-action": `reveal-${which}`, onclick: () => run(() => api.revealConflictFile(id, which)) }, "Show in folder") : null,
+    );
+  }
+
+  function conflictCard(c) {
+    const slash = c.path.lastIndexOf("/");
+    const name = slash >= 0 ? c.path.slice(slash + 1) : c.path;
+    const folder = slash >= 0 ? c.path.slice(0, slash) : "";
+    const act = (choice, label, cls = "btn small") =>
+      el("button", { class: cls, "data-action": choice, onclick: () => resolveConflict(c, choice) }, label);
+    return el(
+      "div",
+      { class: "card conflict", "data-conflict": c.id },
+      el("div", { class: "conflict-name", text: name }),
+      el("div", { class: "muted", text: `${c.pair}${folder ? ` › ${folder.split("/").join(" › ")}` : ""} · ${ago(c.time_ms)}` }),
+      el(
+        "div",
+        { class: "two-col versions" },
+        versionBox("Kept: newer version", c.kept_from, c.current, "newer", c.id),
+        versionBox("Saved: older version", c.other_from, c.other, "older", c.id),
+      ),
+      el(
+        "div",
+        { class: "pair-actions" },
+        act("keep_newer", "Keep newer", "btn small primary"),
+        act("keep_older", "Keep older"),
+        act("keep_both", "Keep both"),
+      ),
+    );
+  }
+
+  async function resolveConflict(c, choice) {
+    if (choice === "keep_older" && !api.confirm(`Put the older version of "${c.path}" back?\n\nIt replaces the newer version here, on Drive and on your other computers. Google Drive keeps the replaced version in the file's version history.`)) return;
+    try {
+      await api.resolveConflict(c.id, choice);
+    } catch (e) {
+      window.alert?.(message(e));
+    }
+    await refresh();
+    await refreshConflicts();
+  }
+
+  async function keepAllNewer() {
+    if (!api.confirm("Keep the newer version of every conflicted file?\n\nThe older copies are deleted from the recovery folder.")) return;
+    try {
+      const failed = await api.resolveAllConflicts("keep_newer");
+      if (failed) window.alert?.(`${failed} could not be resolved; they are still listed.`);
+    } catch (e) {
+      window.alert?.(message(e));
+    }
+    await refresh();
+    await refreshConflicts();
+  }
+
   function renderAttention() {
     const n = state.pairs.filter((p) => p.missing).length;
     attention.hidden = n === 0;
@@ -515,6 +1228,40 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
       f === null
         ? el("progress", { "aria-label": "Sync progress" })
         : el("progress", { "aria-label": "Sync progress", max: "1000", value: String(Math.round(f * 1000)) }),
+      p.stage === "transferring" && p.files?.length ? fileList(p.files) : null,
+    );
+  }
+
+  // The files moving right now, each with its own bar (UI-018).
+  function fileList(files) {
+    const shown = files.slice(0, MAX_FILE_ROWS);
+    const more = files.length - shown.length;
+    return el(
+      "ul",
+      { class: "xfer-list", "aria-label": "Files being transferred" },
+      ...shown.map((f) => fileRow(f)),
+      more > 0 ? el("li", { class: "xfer-more muted", text: `+ ${more} more file${more === 1 ? "" : "s"} transferring` }) : null,
+    );
+  }
+
+  function fileRow(f) {
+    const slash = f.path.lastIndexOf("/");
+    const name = slash >= 0 ? f.path.slice(slash + 1) : f.path;
+    const folder = slash >= 0 ? f.path.slice(0, slash) : "";
+    const pct = f.total ? Math.min(100, Math.floor((f.done / f.total) * 100)) : 0;
+    const what = f.upload ? "Uploading" : "Downloading";
+    return el(
+      "li",
+      { class: `xfer ${f.upload ? "up" : "down"}`, title: f.path, "data-file": f.path },
+      el(
+        "div",
+        { class: "xfer-head" },
+        el("span", { class: "xfer-dir", "aria-label": what, text: f.upload ? "↑" : "↓" }),
+        el("span", { class: "xfer-name", text: name }),
+        folder ? el("span", { class: "xfer-folder muted", text: folder }) : null,
+        el("span", { class: "xfer-bytes muted", text: f.total ? `${fmtBytes(f.done)} of ${fmtBytes(f.total)} · ${pct}%` : what }),
+      ),
+      el("progress", { "aria-label": `${what} ${name}`, max: "100", value: String(pct) }),
     );
   }
 
@@ -584,22 +1331,32 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
         ),
       ),
     );
+    filterHistory();
   }
 
   async function showTab(name) {
     for (const b of tabButtons) b.setAttribute("aria-selected", b.dataset.tab === name ? "true" : "false");
+    homeTab.hidden = name !== "home";
     foldersTab.hidden = name !== "folders";
     devicesTab.hidden = name !== "devices";
     activityTab.hidden = name !== "activity";
+    conflictsTab.hidden = name !== "conflicts";
+    ownershipTab.hidden = name !== "ownership";
+    if (name === "ownership") {
+      await refreshOwnership();
+      await refreshIncoming();
+    }
+    if (name === "conflicts") await refreshConflicts();
     settingsTab.hidden = name !== "settings";
     if (name === "activity") await refreshActivity();
   }
 
   tablist.addEventListener("keydown", (ev) => {
-    if (ev.key !== "ArrowRight" && ev.key !== "ArrowLeft") return;
+    const fwd = ev.key === "ArrowDown" || ev.key === "ArrowRight";
+    if (!fwd && ev.key !== "ArrowUp" && ev.key !== "ArrowLeft") return;
     const i = tabButtons.indexOf(document.activeElement);
     if (i < 0) return;
-    const next = tabButtons[(i + (ev.key === "ArrowRight" ? 1 : tabButtons.length - 1)) % tabButtons.length];
+    const next = tabButtons[(i + (fwd ? 1 : tabButtons.length - 1)) % tabButtons.length];
     next.focus();
     showTab(next.dataset.tab);
   });
@@ -645,6 +1402,8 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
         interval_secs: Number(sInterval.value),
         parallel_files: Number(sParFiles.value),
         parallel_mb: Number(sParMb.value),
+        ownership_batch: Number(sOwnBatch.value),
+        ownership_wait_min: Number(sOwnWait.value),
       });
       if (sAutostart.checked !== !!state.settings.autostart) await api.setAutostart(sAutostart.checked);
       settingsMsg.textContent = "Saved.";
@@ -692,7 +1451,9 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     stepLocal.hidden = add.step !== 2;
     addBack.hidden = add.step !== 2;
     const t = target();
-    addTitle.textContent = add.relocate
+    addTitle.textContent = add.mode === "transfer" && !add.relocate
+      ? "Choose a folder you own to give away"
+      : add.relocate
       ? add.mode === "change"
         ? `Choose a new Drive folder for ${add.relocate.local_path}`
         : `Locate the Drive folder for “${add.relocate.remote_name}”`
@@ -903,6 +1664,17 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
 
   async function addNextClick() {
     addError.textContent = "";
+    if (add.step === 1 && add.mode === "transfer" && !add.relocate) {
+      const t = target();
+      if (!t) return;
+      if (t.owner !== "me") {
+        addError.textContent = `You don't own "${t.name}", so you can't give it away. Folders in shared drives belong to the shared drive.`;
+        return;
+      }
+      closeAdd();
+      await giveFolder(t);
+      return;
+    }
     if (add.step === 1 && add.relocate) {
       const t = target();
       if (!t) return;

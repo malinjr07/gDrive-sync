@@ -20,8 +20,13 @@ use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt as _;
 use tauri_plugin_opener::OpenerExt as _;
 
+use crate::conflicts::{self, Choice, ConflictStore, FileFacts};
+use crate::ownership::OwnershipManager;
 use crate::runner::{ActivityPage, PairStatus, Runner};
 use crate::service::{self, SettingsInput};
+use gds_core::config::random_id;
+use gds_core::ownership::{valid_email, Direction, Failure, Incoming, Job, OwnershipApi, Scope, Status};
+use gds_drive::client::StorageQuota;
 
 /// Everything the commands share.
 pub struct AppState {
@@ -35,6 +40,8 @@ pub struct AppState {
     pub drive: DriveClient<Auth>,
     /// Background sync loop.
     pub runner: Arc<Runner<DriveClient<Auth>>>,
+    /// Ownership transfers (v0.2.0).
+    pub ownership: Arc<OwnershipManager<DriveClient<Auth>>>,
     /// Whether a Google OAuth client was found (`.env`, environment or build).
     pub has_client: bool,
 }
@@ -56,6 +63,8 @@ pub struct SettingsView {
     interval_secs: u32,
     parallel_files: u32,
     parallel_mb: u32,
+    ownership_batch: u32,
+    ownership_wait_min: u32,
     autostart: bool,
 }
 
@@ -87,6 +96,19 @@ pub struct StateView {
     settings: SettingsView,
     pairs: Vec<PairView>,
     devices: Vec<DeviceRow>,
+    /// Conflicts waiting for review.
+    conflicts: usize,
+    /// All syncing paused from the toolbar.
+    paused: bool,
+}
+
+/// The account menu (UI-020).
+#[derive(Serialize)]
+pub struct AccountView {
+    name: String,
+    email: String,
+    device: String,
+    storage: Option<StorageQuota>,
 }
 
 /// A Drive folder in the picker.
@@ -170,10 +192,14 @@ pub async fn get_state(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
             interval_secs: cfg.interval_secs,
             parallel_files: cfg.parallel_files,
             parallel_mb: cfg.parallel_mb,
+            ownership_batch: cfg.ownership_batch,
+            ownership_wait_min: cfg.ownership_wait_min,
             autostart: app.autolaunch().is_enabled().unwrap_or(false),
         },
         pairs,
         devices,
+        conflicts: state.runner.conflicts().list().len(),
+        paused: cfg.paused,
     })
 }
 
@@ -206,8 +232,10 @@ pub async fn login(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> 
             "Signed in as {}",
             state.auth.email().unwrap_or_else(|| "your Google account".into())
         )),
+        conflict: None,
     });
     state.runner.sync_now();
+    state.ownership.resume_after_sign_in();
     let _ = app.emit("gds://changed", ());
     Ok(())
 }
@@ -372,6 +400,297 @@ pub async fn relocate_drive(state: State<'_, AppState>, id: String, remote_id: S
     Ok(())
 }
 
+/// A conflict as the review screen shows it (UI-019).
+#[derive(Serialize)]
+pub struct ConflictView {
+    id: String,
+    time_ms: i64,
+    pair: String,
+    path: String,
+    kept_from: Option<String>,
+    other_from: String,
+    /// The newer version, in the mirrored folder (None if it is gone).
+    current: Option<FileFacts>,
+    /// The older version, in the recovery folder.
+    other: Option<FileFacts>,
+}
+
+/// Conflicts waiting for the user, newest first.
+#[tauri::command]
+pub async fn get_conflicts(state: State<'_, AppState>) -> CmdResult<Vec<ConflictView>> {
+    let cfg = state.cfg.lock().await.clone();
+    Ok(state
+        .runner
+        .conflicts()
+        .list()
+        .into_iter()
+        .filter_map(|r| {
+            let pair = cfg.pairs.iter().find(|p| p.id == r.pair_id)?;
+            let current = conflicts::current_path(&pair.local_path, &r.path).ok()?;
+            Some(ConflictView {
+                current: conflicts::facts(&current),
+                other: conflicts::facts(&r.other_copy),
+                id: r.id,
+                time_ms: r.time_ms,
+                pair: pair.remote_name.clone(),
+                path: r.path,
+                kept_from: r.kept_from,
+                other_from: r.other_from,
+            })
+        })
+        .collect())
+}
+
+fn resolve_one(cfg: &Config, store: &ConflictStore, id: &str, choice: Choice) -> Result<(), String> {
+    let rec = store.get(id).ok_or("This conflict was already resolved.")?;
+    let pair = cfg
+        .pairs
+        .iter()
+        .find(|p| p.id == rec.pair_id)
+        .ok_or("This folder is no longer mirrored.")?;
+    conflicts::resolve(
+        &rec,
+        &pair.local_path,
+        &cfg.recovery_path,
+        choice,
+        std::time::SystemTime::now(),
+    )?;
+    store.remove(id);
+    Ok(())
+}
+
+/// Keeps the newer version, the older one, or both.
+#[tauri::command]
+pub async fn resolve_conflict(state: State<'_, AppState>, id: String, choice: Choice) -> CmdResult<()> {
+    let cfg = state.cfg.lock().await.clone();
+    resolve_one(&cfg, &state.runner.conflicts(), &id, choice)?;
+    state.runner.sync_now();
+    Ok(())
+}
+
+/// Applies one choice to every open conflict; returns how many could not be resolved.
+#[tauri::command]
+pub async fn resolve_all_conflicts(state: State<'_, AppState>, choice: Choice) -> CmdResult<usize> {
+    let cfg = state.cfg.lock().await.clone();
+    let store = state.runner.conflicts();
+    let failed = store
+        .list()
+        .iter()
+        .filter(|r| resolve_one(&cfg, &store, &r.id, choice).is_err())
+        .count();
+    state.runner.sync_now();
+    Ok(failed)
+}
+
+/// Shows one version of a conflicted file in the file manager (never opens or
+/// runs it). `which` is "newer" or "older".
+#[tauri::command]
+pub async fn reveal_conflict_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    which: String,
+) -> CmdResult<()> {
+    let cfg = state.cfg.lock().await.clone();
+    let rec = state
+        .runner
+        .conflicts()
+        .get(&id)
+        .ok_or("This conflict was already resolved.")?;
+    let path = match which.as_str() {
+        "older" => rec.other_copy.clone(),
+        "newer" => {
+            let pair = cfg
+                .pairs
+                .iter()
+                .find(|p| p.id == rec.pair_id)
+                .ok_or("This folder is no longer mirrored.")?;
+            conflicts::current_path(&pair.local_path, &rec.path)?
+        }
+        _ => return Err("Unknown version.".into()),
+    };
+    if !path.is_file() {
+        return Err("That file is not there anymore.".into());
+    }
+    app.opener().reveal_item_in_dir(path).map_err(|e| e.to_string())
+}
+
+/// One ownership job, for the Ownership tab (OWN-014).
+#[derive(Serialize)]
+pub struct JobView {
+    id: String,
+    direction: Direction,
+    scope: Scope,
+    root_id: String,
+    root_name: String,
+    email: String,
+    created_ms: i64,
+    status: Status,
+    next_at_ms: Option<i64>,
+    /// Items found so far.
+    found: u64,
+    /// Items still to handle.
+    left: u64,
+    done: u64,
+    skipped: u64,
+    failed: u64,
+    failures: Vec<Failure>,
+    batches: u32,
+    last_error: Option<String>,
+}
+
+impl From<Job> for JobView {
+    fn from(j: Job) -> Self {
+        Self {
+            left: j.queue.len() as u64,
+            found: j.total,
+            failures: j.failures.into_iter().take(20).collect(),
+            id: j.id,
+            direction: j.direction,
+            scope: j.scope,
+            root_id: j.root_id,
+            root_name: j.root_name,
+            email: j.email,
+            created_ms: j.created_ms,
+            status: j.status,
+            next_at_ms: j.next_at_ms,
+            done: j.done,
+            skipped: j.skipped,
+            failed: j.failed,
+            batches: j.batches,
+            last_error: j.last_error,
+        }
+    }
+}
+
+/// The Ownership tab.
+#[derive(Serialize)]
+pub struct OwnershipView {
+    jobs: Vec<JobView>,
+    batch: u32,
+    wait_min: u32,
+}
+
+/// Ownership jobs and batch settings.
+#[tauri::command]
+pub async fn get_ownership(state: State<'_, AppState>) -> CmdResult<OwnershipView> {
+    let cfg = state.cfg.lock().await;
+    Ok(OwnershipView {
+        jobs: state.ownership.jobs().into_iter().map(JobView::from).collect(),
+        batch: cfg.ownership_batch,
+        wait_min: cfg.ownership_wait_min,
+    })
+}
+
+/// Folders other people offered to this account.
+#[tauri::command]
+pub async fn list_incoming(state: State<'_, AppState>) -> CmdResult<Vec<Incoming>> {
+    state.ownership.api().incoming().await.map_err(|e| e.to_string())
+}
+
+/// Starts offering a folder (or the folder and everything inside) to `email`.
+#[tauri::command]
+pub async fn start_transfer(
+    state: State<'_, AppState>,
+    folder_id: String,
+    email: String,
+    scope: Scope,
+) -> CmdResult<()> {
+    let email = email.trim().to_lowercase();
+    if !valid_email(&email) {
+        return Err("Enter the new owner's Google email address.".into());
+    }
+    if !service::valid_drive_id(&folder_id) {
+        return Err("That is not a valid Google Drive folder.".into());
+    }
+    if state
+        .auth
+        .email()
+        .is_some_and(|me| me.eq_ignore_ascii_case(&email))
+    {
+        return Err("That is your own account.".into());
+    }
+    let api = state.ownership.api();
+    let root = api.item(&folder_id).await.map_err(|e| e.to_string())?;
+    if !root.owned_by_me {
+        return Err(format!(
+            "You don't own \"{}\", so you can't transfer it. (Items in shared drives belong to the shared drive.)",
+            root.name
+        ));
+    }
+    if state
+        .ownership
+        .jobs()
+        .iter()
+        .any(|j| j.active() && j.direction == Direction::Send && j.root_id == root.id)
+    {
+        return Err("This folder is already being transferred.".into());
+    }
+    let job = Job::new(
+        random_id(8),
+        Direction::Send,
+        scope,
+        &root,
+        &email,
+        clock::to_ms(std::time::SystemTime::now()),
+    );
+    state.ownership.add(job);
+    Ok(())
+}
+
+/// Starts accepting a folder offered to this account.
+#[tauri::command]
+pub async fn accept_transfer(
+    state: State<'_, AppState>,
+    folder_id: String,
+    scope: Scope,
+    from: Option<String>,
+) -> CmdResult<()> {
+    if !service::valid_drive_id(&folder_id) {
+        return Err("That is not a valid Google Drive folder.".into());
+    }
+    let root = state
+        .ownership
+        .api()
+        .item(&folder_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if root.owned_by_me && scope == Scope::FolderOnly {
+        return Err("You already own this folder.".into());
+    }
+    if state
+        .ownership
+        .jobs()
+        .iter()
+        .any(|j| j.active() && j.direction == Direction::Accept && j.root_id == root.id)
+    {
+        return Err("This folder is already being accepted.".into());
+    }
+    let from = from.or_else(|| root.owner.clone()).unwrap_or_default();
+    let job = Job::new(
+        random_id(8),
+        Direction::Accept,
+        scope,
+        &root,
+        &from,
+        clock::to_ms(std::time::SystemTime::now()),
+    );
+    state.ownership.add(job);
+    Ok(())
+}
+
+/// Pause, resume, cancel or remove an ownership job.
+#[tauri::command]
+pub async fn ownership_job_action(state: State<'_, AppState>, id: String, action: String) -> CmdResult<()> {
+    match action.as_str() {
+        "pause" => state.ownership.update(&id, Job::pause),
+        "resume" => state.ownership.update(&id, Job::resume),
+        "cancel" => state.ownership.update(&id, Job::cancel),
+        "remove" => state.ownership.remove(&id),
+        _ => Err("Unknown action.".into()),
+    }
+}
+
 /// Syncs every pair now.
 #[tauri::command]
 pub async fn sync_now(state: State<'_, AppState>) -> CmdResult<()> {
@@ -421,6 +740,54 @@ pub async fn open_path(app: AppHandle, state: State<'_, AppState>, path: String)
     std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
     app.opener()
         .open_path(path, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// Pauses or resumes all syncing (UI-020).
+#[tauri::command]
+pub async fn set_paused(state: State<'_, AppState>, paused: bool) -> CmdResult<()> {
+    let mut cfg = state.cfg.lock().await;
+    let mut draft = cfg.clone();
+    draft.paused = paused;
+    save(&state, &draft).await?;
+    *cfg = draft;
+    drop(cfg);
+    state.runner.sync_now();
+    Ok(())
+}
+
+/// Name, email and storage of the signed-in account, for the account menu.
+#[tauri::command]
+pub async fn get_account(state: State<'_, AppState>) -> CmdResult<AccountView> {
+    let device = state.cfg.lock().await.device_name.clone();
+    let me = state.drive.about().await.map_err(|e| e.to_string())?;
+    Ok(AccountView {
+        name: me.display_name,
+        email: me.email_address,
+        device,
+        storage: state.drive.storage_quota().await.ok(),
+    })
+}
+
+/// Opens Google Drive in the browser: a mirrored folder, or Drive's home.
+/// Only drive.google.com URLs built here are opened.
+#[tauri::command]
+pub async fn open_drive(app: AppHandle, folder_id: Option<String>) -> CmdResult<()> {
+    let url = match folder_id.as_deref() {
+        Some(id) if service::valid_drive_id(id) => format!("https://drive.google.com/drive/folders/{id}"),
+        Some(_) => return Err("That is not a valid Google Drive folder.".into()),
+        None => "https://drive.google.com/drive/my-drive".to_string(),
+    };
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// Opens Google's storage page.
+#[tauri::command]
+pub async fn open_storage(app: AppHandle) -> CmdResult<()> {
+    app.opener()
+        .open_url("https://one.google.com/storage", None::<&str>)
         .map_err(|e| e.to_string())
 }
 

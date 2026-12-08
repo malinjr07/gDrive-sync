@@ -40,3 +40,21 @@ Use a spare Google account and test folders. Tick each line and note the result 
 - [ ] PKG-001 / PKG-002: install from the built packages.
 - [ ] PKG-003: install a newer build over an older one; pairs and sign-in kept.
 - [ ] PKG-004: uninstall; reinstall; settings still there.
+
+## Ownership transfer (v0.2.0, OWN-016)
+
+Use two personal Google accounts, both added as test users while the app is in Testing.
+
+1. Account A: create `Transfer test/` with 3 levels of subfolders and about 1500 small files; put one
+   file owned by someone else inside (shared to A with edit access).
+2. A: Ownership → Choose a folder… → `Transfer test` → enter B's email → *Folder and everything inside*.
+   Expect: "Finding items", then 1000 requests, then "next batch at …" about 10 minutes later, then
+   the rest. The file A doesn't own is "left out".
+3. B (another computer or after switching accounts): Ownership → *Offered to you* lists
+   `Transfer test` from A → Accept… → *Folder and everything inside*. Expect batches the same way.
+4. In Google Drive, check that every item's owner is B and A is an editor. Check B's inbox: one
+   "shared a folder" email plus ownership emails.
+5. Repeat with *This folder only* on both sides: only the folder changes owner.
+6. Pause a running transfer, quit the app, start it again, Resume: it continues where it stopped.
+7. Revoke the app's access (myaccount.google.com → Security → Third-party access) during a transfer:
+   it pauses with "Sign in to Google again"; after signing in it continues.

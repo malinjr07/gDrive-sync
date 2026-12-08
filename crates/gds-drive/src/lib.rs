@@ -8,6 +8,8 @@ pub mod client;
 mod error;
 pub mod links;
 pub mod oauth;
+pub mod ownership;
+pub mod quota;
 pub mod token_store;
 
 pub use auth::Auth;

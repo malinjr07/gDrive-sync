@@ -144,6 +144,47 @@ async fn sync_008_conflict_drive_newer_wins_local_version_recovered() {
     );
 }
 
+/// UI-019: each conflict event says where the older version was saved and whose
+/// it was, so the user can review it later.
+#[tokio::test]
+async fn ui_019_conflict_events_point_to_the_saved_older_version() {
+    // This computer's edit is newer.
+    let r = FakeRemote::new();
+    r.web_put(ROOT, "plan.txt", b"base", "Alice");
+    let e = Env::new(&r, "ubuntu-pc");
+    e.sync().await;
+    r.web_put(ROOT, "plan.txt", b"remote edit", "Alice");
+    e.write("plan.txt", "local edit", base(&r) + HOUR);
+    e.sync().await;
+    let ev = e.events();
+    let c = ev.iter().find(|x| x.action == Action::Conflict).unwrap();
+    let info = c.conflict.as_ref().expect("conflict info");
+    assert_eq!(info.pair_id, e.pair.id);
+    assert_eq!(c.device.as_deref(), Some("ubuntu-pc"), "kept version's device");
+    assert_eq!(info.other_from, "Drive web (Alice)");
+    assert_eq!(fs::read_to_string(&info.other_copy).unwrap(), "remote edit");
+    assert!(info.other_copy.starts_with(&e.syncer.recovery_root));
+
+    // The Drive edit is newer.
+    let r = FakeRemote::new();
+    let e = Env::new(&r, "laptop");
+    e.write("n.md", "base", base(&r) - HOUR);
+    e.sync().await;
+    e.write("n.md", "local edit", base(&r) - 30 * MINUTE);
+    r.web_put(ROOT, "n.md", b"remote edit", "Bob");
+    e.sync().await;
+    let ev = e.events();
+    let c = ev.iter().find(|x| x.action == Action::Conflict).unwrap();
+    let info = c.conflict.as_ref().unwrap();
+    assert_eq!(info.other_from, "laptop");
+    assert_eq!(fs::read_to_string(&info.other_copy).unwrap(), "local edit");
+    // Other events carry no conflict info.
+    assert!(ev
+        .iter()
+        .filter(|x| x.action != Action::Conflict)
+        .all(|x| x.conflict.is_none()));
+}
+
 #[tokio::test]
 async fn sync_009_local_delete_trashes_on_drive() {
     let r = FakeRemote::new();

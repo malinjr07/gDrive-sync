@@ -29,7 +29,7 @@ use crate::names::{
 };
 use crate::recovery::{move_file, recovery_dest};
 use crate::remote::{
-    Props, Remote, RemoteError, RemoteFile, MAX_PROPERTY_BYTES, PROP_DEVICE_ID, PROP_DEVICE_NAME,
+    Meter, Props, Remote, RemoteError, RemoteFile, MAX_PROPERTY_BYTES, PROP_DEVICE_ID, PROP_DEVICE_NAME,
     PROP_SYNCED_AT,
 };
 use crate::state::{PairState, StateEntry, StateError};
@@ -81,6 +81,21 @@ pub struct Event {
     /// Extra detail.
     #[serde(default)]
     pub detail: Option<String>,
+    /// For [`Action::Conflict`]: where the version that lost was saved (UI-019).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<ConflictInfo>,
+}
+
+/// What the user needs to review a conflict: the newer version stays in the
+/// mirrored folder; the older one was saved to the recovery folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictInfo {
+    /// The pair's ID.
+    pub pair_id: String,
+    /// The saved older version.
+    pub other_copy: PathBuf,
+    /// Device that made the older version.
+    pub other_from: String,
 }
 
 /// Which device last synced how many files.
@@ -214,7 +229,32 @@ pub struct Progress {
     pub bytes_total: u64,
     /// Transfers running right now (transfer stage only).
     pub active: usize,
+    /// The files being transferred right now, with their progress (UI-018).
+    #[serde(default)]
+    pub files: Vec<FileProgress>,
+    /// The next files waiting to start, at most [`MAX_QUEUED_SHOWN`] (UI-020).
+    #[serde(default)]
+    pub queued: Vec<FileProgress>,
 }
+
+/// Waiting files listed in [`Progress::queued`].
+pub const MAX_QUEUED_SHOWN: usize = 200;
+
+/// One file being uploaded or downloaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileProgress {
+    /// Path inside the mirrored folder.
+    pub path: String,
+    /// `true` for an upload, `false` for a download.
+    pub upload: bool,
+    /// Bytes moved so far.
+    pub done: u64,
+    /// File size.
+    pub total: u64,
+}
+
+/// How often per-file progress is reported while transfers run.
+const PROGRESS_TICK: Duration = Duration::from_millis(400);
 
 impl Progress {
     fn of(stage: Stage, done: u64, total: u64) -> Self {
@@ -225,6 +265,8 @@ impl Progress {
             bytes_done: 0,
             bytes_total: 0,
             active: 0,
+            files: Vec::new(),
+            queued: Vec::new(),
         }
     }
 }
@@ -564,6 +606,18 @@ impl<R: Remote> Syncer<R> {
     }
 
     fn emit(&self, pair: &str, action: Action, path: &str, device: Option<String>, detail: Option<String>) {
+        self.emit_full(pair, action, path, device, detail, None);
+    }
+
+    fn emit_full(
+        &self,
+        pair: &str,
+        action: Action,
+        path: &str,
+        device: Option<String>,
+        detail: Option<String>,
+        conflict: Option<ConflictInfo>,
+    ) {
         (self.log)(Event {
             time_ms: clock::to_ms(self.clock.now()),
             pair: pair.to_string(),
@@ -571,6 +625,7 @@ impl<R: Remote> Syncer<R> {
             path: path.to_string(),
             device,
             detail,
+            conflict,
         });
     }
 
@@ -1240,7 +1295,7 @@ impl<R: Remote> Run<'_, R> {
                 // Deleted on Drive and unchanged here: keep a copy in recovery (SYNC-010).
                 let me = self.s.device_name.clone();
                 match self.recover_local(&l, &me, l.mtime, "deleted on Drive") {
-                    Ok(()) => {
+                    Ok(_) => {
                         self.st.entries.remove(k);
                         self.local.remove(k);
                     }
@@ -1299,15 +1354,24 @@ impl<R: Remote> Run<'_, R> {
         }
         let from = origin(&re.file);
         let me = self.s.device_name.clone();
-        if let Err(err) = self.recover_local(l, &me, l.mtime, &format!("older than the copy from {from}")) {
-            self.fail(&l.rel, err);
-            return;
-        }
-        self.emit(
+        let saved = match self.recover_local(l, &me, l.mtime, &format!("older than the copy from {from}")) {
+            Ok(p) => p,
+            Err(err) => {
+                self.fail(&l.rel, err);
+                return;
+            }
+        };
+        self.s.emit_full(
+            &self.pair.remote_name,
             Action::Conflict,
             &l.rel,
             Some(from.clone()),
             Some(format!("both sides changed; kept the newer version from {from}")),
+            Some(ConflictInfo {
+                pair_id: self.pair.id.clone(),
+                other_copy: saved,
+                other_from: me,
+            }),
         );
         self.local.remove(k);
         self.jobs.push(Job::Download {
@@ -1317,7 +1381,13 @@ impl<R: Remote> Run<'_, R> {
         });
     }
 
-    fn recover_local(&mut self, l: &LocalEntry, from: &str, synced: SystemTime, why: &str) -> io::Result<()> {
+    fn recover_local(
+        &mut self,
+        l: &LocalEntry,
+        from: &str,
+        synced: SystemTime,
+        why: &str,
+    ) -> io::Result<PathBuf> {
         let dst = recovery_dest(
             &self.s.recovery_root,
             from,
@@ -1334,7 +1404,7 @@ impl<R: Remote> Run<'_, R> {
             Some(from.to_string()),
             Some(format!("{why}; saved to {}", dst.display())),
         );
-        Ok(())
+        Ok(dst)
     }
 
     /// Queues an upload. New files get their Drive parent folder created first
@@ -1374,7 +1444,11 @@ impl<R: Remote> Run<'_, R> {
         let cx = &cx;
         let limits = self.s.limits;
         let mut running: Running<'_> = Vec::new();
+        // What each running transfer is, for the per-file list: (slot, file, meter).
+        let mut active: Vec<(u64, FileProgress, Meter)> = Vec::new();
+        let mut next_slot: u64 = 0;
         let mut active_bytes: u64 = 0;
+        let mut finished_bytes: u64 = 0;
         let sink = self.s.progress.clone();
         let mut prog = Progress {
             stage: Stage::Transferring,
@@ -1383,6 +1457,8 @@ impl<R: Remote> Run<'_, R> {
             bytes_done: 0,
             bytes_total: queue.iter().map(Job::size).sum(),
             active: 0,
+            files: Vec::new(),
+            queued: Vec::new(),
         };
         loop {
             while let Some(size) = queue.front().map(Job::size) {
@@ -1391,30 +1467,81 @@ impl<R: Remote> Run<'_, R> {
                 }
                 let Some(job) = queue.pop_front() else { break };
                 active_bytes = active_bytes.saturating_add(size);
-                running.push(Box::pin(async move { (size, execute(cx, job).await) }));
+                let slot = next_slot;
+                next_slot += 1;
+                let meter = Meter::new();
+                let (path, upload, total) = job.label();
+                active.push((
+                    slot,
+                    FileProgress {
+                        path,
+                        upload,
+                        done: 0,
+                        total,
+                    },
+                    meter.clone(),
+                ));
+                running.push(Box::pin(
+                    async move { (slot, size, execute(cx, job, meter).await) },
+                ));
             }
             prog.active = running.len();
+            prog.files = active
+                .iter()
+                .map(|(_, f, m)| FileProgress {
+                    done: m.get().min(f.total),
+                    ..f.clone()
+                })
+                .collect();
+            prog.queued = queue
+                .iter()
+                .take(MAX_QUEUED_SHOWN)
+                .map(|j| {
+                    let (path, upload, total) = j.label();
+                    FileProgress {
+                        path,
+                        upload,
+                        done: 0,
+                        total,
+                    }
+                })
+                .collect();
+            let in_flight: u64 = prog.files.iter().map(|f| f.done).sum();
+            prog.bytes_done = finished_bytes.saturating_add(in_flight).min(prog.bytes_total);
             report(sink.as_ref(), prog.clone());
+            let last_tick = std::time::Instant::now();
             let next = std::future::poll_fn(|ctx| {
                 if running.is_empty() {
-                    return Poll::Ready(None);
+                    return Poll::Ready(Step::Empty);
                 }
                 for i in 0..running.len() {
                     if let Poll::Ready(v) = running[i].as_mut().poll(ctx) {
                         drop(running.swap_remove(i));
-                        return Poll::Ready(Some(v));
+                        return Poll::Ready(Step::Done(Box::new(v)));
                     }
+                }
+                // Transfers wake this task as bytes move, so this keeps the
+                // per-file progress fresh without a timer.
+                if last_tick.elapsed() >= PROGRESS_TICK {
+                    return Poll::Ready(Step::Tick);
                 }
                 Poll::Pending
             })
             .await;
-            let Some((size, outcome)) = next else { break };
+            let (slot, size, outcome) = match next {
+                Step::Empty => break,
+                Step::Tick => continue,
+                Step::Done(v) => *v,
+            };
+            active.retain(|(s, _, _)| *s != slot);
             active_bytes = active_bytes.saturating_sub(size);
+            finished_bytes = finished_bytes.saturating_add(size);
             prog.done += 1;
-            prog.bytes_done = prog.bytes_done.saturating_add(size);
             self.apply(outcome);
             self.save_soon();
         }
+        prog.files.clear();
+        prog.queued.clear();
     }
 
     fn apply(&mut self, out: Outcome) {
@@ -1612,7 +1739,17 @@ impl<R: Remote> Run<'_, R> {
 }
 
 /// Transfers in progress.
-type Running<'a> = Vec<Pin<Box<dyn Future<Output = (u64, Outcome)> + Send + 'a>>>;
+type Running<'a> = Vec<Pin<Box<dyn Future<Output = (u64, u64, Outcome)> + Send + 'a>>>;
+
+/// What the transfer loop woke up for.
+enum Step {
+    /// A transfer finished: (slot, size, outcome).
+    Done(Box<(u64, u64, Outcome)>),
+    /// Time to report per-file progress.
+    Tick,
+    /// Nothing is running.
+    Empty,
+}
 
 /// A queued transfer.
 #[derive(Debug)]
@@ -1642,6 +1779,21 @@ impl Job {
             Self::Upload { l, .. } => l.size,
             Self::Download { re, .. } => re.file.size,
             Self::KeepLocal { l, re, .. } => l.size.saturating_add(re.file.size),
+        }
+    }
+
+    /// (path, is upload, bytes shown) for the per-file list.
+    fn label(&self) -> (String, bool, u64) {
+        match self {
+            Self::Upload { l, .. } => (l.rel.clone(), true, l.size),
+            Self::Download { re, expect, .. } => (
+                expect.as_ref().map_or_else(|| re.rel.clone(), |l| l.rel.clone()),
+                false,
+                re.file.size,
+            ),
+            // The Drive version is saved to the recovery folder first; the bar
+            // follows the upload of this computer's version.
+            Self::KeepLocal { l, .. } => (l.rel.clone(), true, l.size),
         }
     }
 }
@@ -1692,14 +1844,19 @@ fn unchanged(abs: &Path, l: &LocalEntry) -> bool {
 }
 
 /// Downloads to `<dest>.gdsync-part`, checks the MD5, then renames into place.
-async fn fetch<R: Remote>(cx: &Ctx<'_, R>, re: &RemoteEntry, dest: &Path) -> Result<(), String> {
+async fn fetch<R: Remote>(
+    cx: &Ctx<'_, R>,
+    re: &RemoteEntry,
+    dest: &Path,
+    meter: &Meter,
+) -> Result<(), String> {
     if let Some(dir) = dest.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let mut tmp_name = dest.as_os_str().to_owned();
     tmp_name.push(PART_SUFFIX);
     let tmp = PathBuf::from(tmp_name);
-    if let Err(e) = cx.s.remote.download_to(&re.file.id, &tmp).await {
+    if let Err(e) = cx.s.remote.download_metered(&re.file.id, &tmp, meter).await {
         let _ = fs::remove_file(&tmp);
         return Err(e.to_string());
     }
@@ -1730,6 +1887,7 @@ async fn exec_upload<R: Remote>(
     l: LocalEntry,
     update_id: Option<String>,
     parent: String,
+    meter: &Meter,
 ) -> Outcome {
     let abs = cx.abs(&l.rel);
     let sum = match hash_file(abs.clone()).await {
@@ -1742,10 +1900,14 @@ async fn exec_upload<R: Remote>(
         }
     };
     let result = match &update_id {
-        Some(id) => cx.s.remote.update(id, &abs, l.mod_ms, &cx.props).await,
+        Some(id) => {
+            cx.s.remote
+                .update_metered(id, &abs, l.mod_ms, &cx.props, meter)
+                .await
+        }
         None => {
             cx.s.remote
-                .upload(&parent, base_name(&l.rel), &abs, l.mod_ms, &cx.props)
+                .upload_metered(&parent, base_name(&l.rel), &abs, l.mod_ms, &cx.props, meter)
                 .await
         }
     };
@@ -1772,6 +1934,7 @@ async fn exec_download<R: Remote>(
     k: String,
     re: RemoteEntry,
     expect: Option<LocalEntry>,
+    meter: &Meter,
 ) -> Outcome {
     let rel = expect.as_ref().map_or_else(|| re.rel.clone(), |l| l.rel.clone());
     let abs = cx.abs(&rel);
@@ -1780,7 +1943,7 @@ async fn exec_download<R: Remote>(
         None if abs.symlink_metadata().is_ok() => return Outcome::Skipped,
         _ => {}
     }
-    if let Err(msg) = fetch(cx, &re, &abs).await {
+    if let Err(msg) = fetch(cx, &re, &abs, meter).await {
         return Outcome::Failed { rel, msg };
     }
     match fs::metadata(&abs) {
@@ -1798,15 +1961,15 @@ async fn exec_download<R: Remote>(
     }
 }
 
-async fn execute<R: Remote>(cx: &Ctx<'_, R>, job: Job) -> Outcome {
+async fn execute<R: Remote>(cx: &Ctx<'_, R>, job: Job, meter: Meter) -> Outcome {
     match job {
         Job::Upload {
             k,
             l,
             update_id,
             parent,
-        } => exec_upload(cx, k, l, update_id, parent).await,
-        Job::Download { k, re, expect } => exec_download(cx, k, re, expect).await,
+        } => exec_upload(cx, k, l, update_id, parent, &meter).await,
+        Job::Download { k, re, expect } => exec_download(cx, k, re, expect, &meter).await,
         Job::KeepLocal { k, l, re } => {
             let from = origin(&re.file);
             let dst = recovery_dest(
@@ -1817,7 +1980,7 @@ async fn execute<R: Remote>(cx: &Ctx<'_, R>, job: Job) -> Outcome {
                 &cx.pair.remote_name,
                 &re.rel,
             );
-            if let Err(msg) = fetch(cx, &re, &dst).await {
+            if let Err(msg) = fetch(cx, &re, &dst, &Meter::new()).await {
                 return Outcome::Failed { rel: l.rel, msg };
             }
             let name = &cx.pair.remote_name;
@@ -1825,20 +1988,25 @@ async fn execute<R: Remote>(cx: &Ctx<'_, R>, job: Job) -> Outcome {
                 name,
                 Action::Recover,
                 &re.rel,
-                Some(from),
+                Some(from.clone()),
                 Some(format!(
                     "older than this device's copy; saved to {}",
                     dst.display()
                 )),
             );
-            cx.s.emit(
+            cx.s.emit_full(
                 name,
                 Action::Conflict,
                 &l.rel,
                 Some(cx.s.device_name.clone()),
                 Some("both sides changed; kept this device's newer version".into()),
+                Some(ConflictInfo {
+                    pair_id: cx.pair.id.clone(),
+                    other_copy: dst.clone(),
+                    other_from: from.clone(),
+                }),
             );
-            let out = exec_upload(cx, k, l, Some(re.file.id.clone()), re.parent.clone()).await;
+            let out = exec_upload(cx, k, l, Some(re.file.id.clone()), re.parent.clone(), &meter).await;
             Outcome::Recovered(Box::new(out))
         }
     }

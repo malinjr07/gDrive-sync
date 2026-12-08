@@ -2,6 +2,8 @@
 //! system tray; closing the window only hides it.
 
 pub mod commands;
+pub mod conflicts;
+pub mod ownership;
 pub mod runner;
 pub mod service;
 mod tray;
@@ -71,15 +73,26 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = handle.emit("gds://changed", ());
             }),
     );
+    let owners = Arc::new(ownership::OwnershipManager::new(
+        &data_dir,
+        drive.clone(),
+        Arc::clone(&cfg),
+    ));
+    let handle = app.handle().clone();
+    owners.set_on_change(move || {
+        let _ = handle.emit("gds://changed", ());
+    });
     app.manage(AppState {
         data_dir,
         cfg,
-        auth,
+        auth: Arc::clone(&auth),
         drive,
         runner: Arc::clone(&runner),
+        ownership: Arc::clone(&owners),
         has_client: !client_id.is_empty(),
     });
     tauri::async_runtime::spawn(runner.run_forever());
+    tauri::async_runtime::spawn(owners.run_forever(move || auth.signed_in()));
     tray::create(app.handle())?;
     if !std::env::args().any(|a| a == "--minimized") {
         tray::show_main(app.handle());
@@ -120,6 +133,19 @@ pub fn run() {
             commands::remove_pair,
             commands::relocate_local,
             commands::relocate_drive,
+            commands::get_conflicts,
+            commands::resolve_conflict,
+            commands::resolve_all_conflicts,
+            commands::reveal_conflict_file,
+            commands::get_ownership,
+            commands::list_incoming,
+            commands::start_transfer,
+            commands::accept_transfer,
+            commands::ownership_job_action,
+            commands::set_paused,
+            commands::get_account,
+            commands::open_drive,
+            commands::open_storage,
             commands::sync_now,
             commands::save_settings,
             commands::set_autostart,

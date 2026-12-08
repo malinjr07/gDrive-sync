@@ -7,6 +7,7 @@ pub mod config;
 pub mod engine;
 pub mod fsutil;
 pub mod names;
+pub mod ownership;
 pub mod recovery;
 pub mod remote;
 pub mod state;

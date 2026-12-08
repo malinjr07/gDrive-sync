@@ -93,6 +93,34 @@ pub struct Config {
     /// Megabytes that may be in flight when more transfers than `parallel_files` run.
     #[serde(default = "default_parallel_mb")]
     pub parallel_mb: u32,
+    /// Ownership requests sent or accepted per batch (OWN-003).
+    #[serde(default = "default_ownership_batch")]
+    pub ownership_batch: u32,
+    /// Minutes to wait between ownership batches.
+    #[serde(default = "default_ownership_wait")]
+    pub ownership_wait_min: u32,
+    /// All syncing paused from the toolbar (UI-020).
+    #[serde(default)]
+    pub paused: bool,
+}
+
+fn default_ownership_batch() -> u32 {
+    crate::ownership::MAX_BATCH
+}
+
+fn default_ownership_wait() -> u32 {
+    10
+}
+
+/// Checks the ownership batch settings (OWN-003).
+pub fn validate_ownership_batching(batch: u32, wait_min: u32) -> Result<(), ConfigError> {
+    if !(1..=crate::ownership::MAX_BATCH).contains(&batch) {
+        return Err(invalid("Ownership requests per batch must be 1 to 1000."));
+    }
+    if !(1..=1440).contains(&wait_min) {
+        return Err(invalid("The wait between batches must be 1 to 1440 minutes."));
+    }
+    Ok(())
 }
 
 fn default_parallel_files() -> u32 {
@@ -181,6 +209,9 @@ impl Config {
                     pairs: Vec::new(),
                     parallel_files: default_parallel_files(),
                     parallel_mb: default_parallel_mb(),
+                    ownership_batch: default_ownership_batch(),
+                    ownership_wait_min: default_ownership_wait(),
+                    paused: false,
                 };
                 c.save(dir)?;
                 Ok(c)

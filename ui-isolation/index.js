@@ -3,7 +3,7 @@
 // (Plugin permissions are enforced separately by capabilities/default.json.)
 const ALLOWED = new Set([
   "get_state", "login", "logout", "list_drive_folders", "search_drive_folders", "resolve_drive_folder",
-  "pick_folder", "add_pair", "toggle_pair", "remove_pair", "relocate_local", "relocate_drive", "sync_now", "save_settings",
+  "pick_folder", "add_pair", "toggle_pair", "remove_pair", "relocate_local", "relocate_drive", "get_conflicts", "resolve_conflict", "resolve_all_conflicts", "reveal_conflict_file", "get_ownership", "list_incoming", "start_transfer", "accept_transfer", "ownership_job_action", "set_paused", "get_account", "open_drive", "open_storage", "sync_now", "save_settings",
   "set_autostart", "get_activity", "open_path", "quit",
 ]);
 

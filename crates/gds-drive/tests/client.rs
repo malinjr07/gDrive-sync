@@ -35,6 +35,7 @@ fn opts() -> ClientOptions {
         base_delay: Duration::from_millis(5),
         request_timeout: Duration::from_secs(2),
         upload_chunk: 256 * 1024,
+        quota_units_per_min: 1_000_000,
     }
 }
 
@@ -383,6 +384,7 @@ async fn net_014_stalled_server_times_out() {
         base_delay: Duration::from_millis(1),
         request_timeout: Duration::from_millis(300),
         upload_chunk: 256 * 1024,
+        quota_units_per_min: 1_000_000,
     };
     let client = DriveClient::for_tests(tokens, &server.uri(), o);
     Mock::given(path("/drive/v3/files/slow"))
@@ -582,11 +584,15 @@ async fn net_019_chunked_upload_resumes_after_a_failed_chunk() {
     let p = dir.path().join("big.bin");
     let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
     std::fs::write(&p, &data).unwrap();
+    let meter = gds_core::remote::Meter::new();
     let f = client
-        .upload("root", "big.bin", &p, 1_796_464_800_000, &Props::new())
+        .upload_metered("root", "big.bin", &p, 1_796_464_800_000, &Props::new(), &meter)
         .await
         .unwrap();
     assert_eq!(f.id, "big");
+    // UI-018: the meter ends at the file size (it went back to 256 KiB after the
+    // failed chunk, not to zero).
+    assert_eq!(meter.get(), size);
 
     // Bytes were never sent twice from the start, and each chunk carried its own slice.
     let puts: Vec<_> = server
@@ -626,6 +632,7 @@ async fn net_019_network_errors_include_the_cause() {
         base_delay: Duration::from_millis(1),
         request_timeout: Duration::from_millis(500),
         upload_chunk: 256 * 1024,
+        quota_units_per_min: 1_000_000,
     };
     // Nothing listens on port 9 (discard) on test machines.
     let client = DriveClient::for_tests(tokens, "http://127.0.0.1:9", o);

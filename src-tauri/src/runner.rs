@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use gds_core::clock::{self, SystemClock};
 use gds_core::config::{Config, Missing, MissingSide, PairConfig};
+
+use crate::conflicts::{ConflictRecord, ConflictStore};
 use gds_core::engine::{
     Action, Event, Progress, ProgressSink, Stage, SyncError, SyncResult, Syncer, TransferLimits,
 };
@@ -181,6 +183,7 @@ pub struct Runner<R> {
     cfg: Arc<tokio::sync::Mutex<Config>>,
     status: Statuses,
     log: Arc<EventLog>,
+    conflicts: Arc<ConflictStore>,
     token: tokio::sync::Mutex<Option<String>>,
     last_full: Mutex<HashMap<String, Instant>>,
     last_clean: Mutex<Option<Instant>>,
@@ -234,7 +237,10 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
     #[must_use]
     pub fn with_config(data_dir: PathBuf, remote: R, cfg: Arc<tokio::sync::Mutex<Config>>) -> Self {
         let log = Arc::new(EventLog::open(data_dir.join("activity.log")));
+        let pairs = cfg.try_lock().map(|c| c.pairs.clone()).unwrap_or_default();
+        let conflicts = Arc::new(ConflictStore::open(&data_dir, &pairs));
         Self {
+            conflicts,
             data_dir,
             remote,
             cfg,
@@ -281,6 +287,12 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
     #[must_use]
     pub fn events(&self, limit: usize) -> Vec<Event> {
         self.log.recent(limit)
+    }
+
+    /// Conflicts waiting for the user (UI-019).
+    #[must_use]
+    pub fn conflicts(&self) -> Arc<ConflictStore> {
+        Arc::clone(&self.conflicts)
     }
 
     /// One page of activity, newest first.
@@ -366,6 +378,15 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             }
             return;
         }
+        if cfg.paused {
+            for p in &cfg.pairs {
+                self.set_status(&p.id, |s| {
+                    s.state = "paused".into();
+                    s.progress = None;
+                });
+            }
+            return;
+        }
         self.clean_recovery_hourly(&cfg);
 
         let mut remote_dirty = force;
@@ -389,6 +410,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
         }
 
         let sink = Arc::clone(&self.log);
+        let conflicts = Arc::clone(&self.conflicts);
         let mut syncer = Syncer {
             remote: self.remote.clone(),
             device_id: cfg.device_id.clone(),
@@ -398,7 +420,12 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             settle: Duration::from_secs(3),
             os: Os::current(),
             clock: Arc::new(SystemClock),
-            log: Arc::new(move |e| sink.push(e)),
+            log: Arc::new(move |e| {
+                if let Some(r) = ConflictRecord::from_event(&e) {
+                    conflicts.add(r);
+                }
+                sink.push(e);
+            }),
             limits: TransferLimits {
                 files: cfg.parallel_files.max(1) as usize,
                 bytes: u64::from(cfg.parallel_mb.max(1)) * 1024 * 1024,
@@ -500,6 +527,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                             path: String::new(),
                             device: None,
                             detail: Some(msg.clone()),
+                            conflict: None,
                         });
                     }
                     self.set_status(&p.id, |s| {
@@ -574,6 +602,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             path: String::new(),
             device: None,
             detail: Some(msg.to_string()),
+            conflict: None,
         });
     }
 
@@ -602,6 +631,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                         "removed {n} recovery folder(s) older than {} days",
                         cfg.retention_days
                     )),
+                    conflict: None,
                 });
             }
         }

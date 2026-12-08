@@ -1,6 +1,6 @@
 // UI tests. IDs refer to docs/test-catalogue.md.
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { createApp, progressText, fmtBytes } from "../src/app.js";
+import { createApp, progressText, fmtBytes, etaText } from "../src/app.js";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
@@ -37,6 +37,19 @@ function fakeApi(state) {
     getActivity: vi.fn(async () => []),
     openPath: vi.fn(async () => {}),
     quit: vi.fn(async () => {}),
+    getConflicts: vi.fn(async () => []),
+    setPaused: vi.fn(async () => {}),
+    getAccount: vi.fn(async () => ({ name: "Mozadik Trueman", email: "me@gmail.com", device: "ubuntu-pc", storage: { usage: 440 * 1024 ** 3, limit: 5 * 1024 ** 4 } })),
+    openDrive: vi.fn(async () => {}),
+    openStorage: vi.fn(async () => {}),
+    getOwnership: vi.fn(async () => ({ jobs: [], batch: 1000, wait_min: 10 })),
+    listIncoming: vi.fn(async () => []),
+    startTransfer: vi.fn(async () => {}),
+    acceptTransfer: vi.fn(async () => {}),
+    ownershipJobAction: vi.fn(async () => {}),
+    resolveConflict: vi.fn(async () => {}),
+    resolveAllConflicts: vi.fn(async () => 0),
+    revealConflictFile: vi.fn(async () => {}),
     relocateLocal: vi.fn(async () => {}),
     relocateDrive: vi.fn(async () => {}),
     confirm: vi.fn(() => true),
@@ -309,6 +322,8 @@ describe("UI-005 settings", () => {
       interval_secs: 60,
       parallel_files: 30,
       parallel_mb: 100,
+      ownership_batch: 1000,
+      ownership_wait_min: 10,
     });
     api.saveSettings.mockRejectedValueOnce(new Error("check interval must be 10 to 3600 seconds"));
     type("#s-interval", "5");
@@ -494,10 +509,393 @@ describe("UI-008 accessibility basics", () => {
       expect((b.textContent || b.getAttribute("aria-label") || "").trim().length, b.outerHTML).toBeGreaterThan(0);
     }
     const tabs = root.querySelectorAll("[role='tab']");
-    expect(tabs.length).toBe(4);
+    expect(tabs.length).toBe(7); // Home, Sync activity, Folders, Ownership, Conflicts, Devices, Settings
+    expect($("[data-tab='home']").getAttribute("aria-selected")).toBe("true"); // opens on Home, like Drive
     await click("[data-tab='devices']");
     expect($("[data-tab='devices']").getAttribute("aria-selected")).toBe("true");
     expect($("[data-tab='folders']").getAttribute("aria-selected")).toBe("false");
     expect($("[role='dialog']").getAttribute("aria-modal")).toBe("true");
+  });
+});
+
+describe("UI-017 the isolation frame is never visible", () => {
+  it("our stylesheet hides Tauri's isolation iframe", async () => {
+    const fs = await import("node:fs");
+    const css = fs.readFileSync(new URL("../src/style.css", import.meta.url), "utf8");
+    expect(css).toMatch(/#__tauri_isolation__\s*\{\s*display:\s*none\s*!important/);
+  });
+});
+
+describe("UI-018 files transferring now", () => {
+  const files = [
+    { path: "Reels/2026/clip-01.mp4", upload: true, done: 31 * 1024 * 1024, total: 100 * 1024 * 1024 },
+    { path: "cover.png", upload: false, done: 0, total: 2048 },
+    ...Array.from({ length: 9 }, (_, i) => ({ path: `bulk/f${i}.jpg`, upload: true, done: 1, total: 10 })),
+  ];
+  const syncing = (progress) => pair({ status: { state: "syncing", last: {}, progress } });
+
+  it("lists each file with direction, folder, bytes and its own bar", async () => {
+    const progress = { stage: "transferring", done: 3, total: 40, bytes_done: 1, bytes_total: 2, active: 11, files };
+    const api = fakeApi(() => baseState({ pairs: [syncing(progress)] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    const rows = root.querySelectorAll(".xfer-list .xfer");
+    expect(rows.length).toBe(8); // capped
+    const clip = $("[data-file='Reels/2026/clip-01.mp4']");
+    expect(clip.classList.contains("up")).toBe(true);
+    expect(clip.querySelector(".xfer-name").textContent).toBe("clip-01.mp4");
+    expect(clip.querySelector(".xfer-folder").textContent).toBe("Reels/2026");
+    expect(clip.querySelector(".xfer-bytes").textContent).toBe("31 MB of 100 MB · 31%");
+    expect(clip.querySelector("progress").getAttribute("value")).toBe("31");
+    const cover = $("[data-file='cover.png']");
+    expect(cover.classList.contains("down")).toBe(true);
+    expect(cover.querySelector(".xfer-dir").getAttribute("aria-label")).toBe("Downloading");
+    expect(cover.querySelector(".xfer-folder")).toBeNull();
+    expect($(".xfer-more").textContent).toBe("+ 3 more files transferring");
+  });
+
+  it("shows no file list outside the transfer stage", async () => {
+    const progress = { stage: "listing", done: 3, total: 10, bytes_done: 0, bytes_total: 0, active: 0, files: [] };
+    const api = fakeApi(() => baseState({ pairs: [syncing(progress)] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect(root.querySelector(".xfer-list")).toBeNull();
+  });
+});
+
+describe("UI-019 conflict review", () => {
+  const conflict = (over = {}) => ({
+    id: "c1",
+    time_ms: Date.now() - 60_000,
+    pair: "Media-Assets",
+    path: "Reels/2026/clip.mp4",
+    kept_from: "ACER-ASPIRE-15",
+    other_from: "My Mac",
+    current: { size: 2 * 1024 * 1024, modified_ms: 1_796_740_000_000 },
+    other: { size: 1024 * 1024, modified_ms: 1_796_730_000_000 },
+    ...over,
+  });
+
+  it("shows a count on the Conflicts tab only when there are some", async () => {
+    let n = 26;
+    const api = fakeApi(() => baseState({ conflicts: n }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect(visible("#conflict-badge")).toBe(true);
+    expect($("#conflict-badge").textContent).toBe("26");
+    n = 0;
+    await app.refresh();
+    expect(visible("#conflict-badge")).toBe(false);
+  });
+
+  it("lists both versions and resolves with the chosen action", async () => {
+    const api = fakeApi(() => baseState({ conflicts: 2 }));
+    api.getConflicts.mockResolvedValue([conflict(), conflict({ id: "c2", path: "a.txt", current: null })]);
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='conflicts']");
+    const card = $("[data-conflict='c1']");
+    expect(card.querySelector(".conflict-name").textContent).toBe("clip.mp4");
+    expect(card.textContent).toContain("Media-Assets › Reels › 2026");
+    expect(card.querySelector(".version.newer").textContent).toContain("From ACER-ASPIRE-15");
+    expect(card.querySelector(".version.newer").textContent).toContain("2.0 MB");
+    expect(card.querySelector(".version.older").textContent).toContain("From My Mac");
+    expect($("[data-conflict='c2'] .version.newer").textContent).toContain("Not there anymore");
+
+    await click("[data-conflict='c1'] [data-action='reveal-older']");
+    expect(api.revealConflictFile).toHaveBeenCalledWith("c1", "older");
+    await click("[data-conflict='c1'] [data-action='keep_newer']");
+    expect(api.resolveConflict).toHaveBeenLastCalledWith("c1", "keep_newer");
+    await click("[data-conflict='c1'] [data-action='keep_both']");
+    expect(api.resolveConflict).toHaveBeenLastCalledWith("c1", "keep_both");
+    await click("[data-conflict='c1'] [data-action='keep_older']");
+    expect(api.confirm).toHaveBeenCalled();
+    expect(api.resolveConflict).toHaveBeenLastCalledWith("c1", "keep_older");
+  });
+
+  it("asks before putting an older version back", async () => {
+    const api = fakeApi(() => baseState({ conflicts: 1 }));
+    api.getConflicts.mockResolvedValue([conflict()]);
+    api.confirm.mockReturnValue(false);
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='conflicts']");
+    await click("[data-conflict='c1'] [data-action='keep_older']");
+    await click("#keep-all-newer");
+    expect(api.resolveConflict).not.toHaveBeenCalled();
+    expect(api.resolveAllConflicts).not.toHaveBeenCalled();
+  });
+
+  it("keeps the newer version of all at once", async () => {
+    const api = fakeApi(() => baseState({ conflicts: 1 }));
+    api.getConflicts.mockResolvedValue([conflict()]);
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='conflicts']");
+    await click("#keep-all-newer");
+    expect(api.resolveAllConflicts).toHaveBeenCalledWith("keep_newer");
+  });
+
+  it("says when there is nothing to review", async () => {
+    const api = fakeApi(() => baseState());
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='conflicts']");
+    expect($("#conflicts").textContent).toContain("No conflicts to review");
+    expect($("#keep-all-newer").disabled).toBe(true);
+  });
+});
+
+describe("OWN-015 ownership tab", () => {
+  const job = (over = {}) => ({
+    id: "j1",
+    direction: "send",
+    scope: "everything",
+    root_id: "fid",
+    root_name: "Clients",
+    email: "bob@gmail.com",
+    created_ms: 1,
+    status: "waiting",
+    next_at_ms: Date.now() + 9 * 60_000,
+    found: 2600,
+    left: 600,
+    done: 2000,
+    skipped: 3,
+    failed: 0,
+    failures: [],
+    batches: 2,
+    last_error: null,
+    ...over,
+  });
+
+  it("gives a folder away: owned folders only, email and scope confirmed", async () => {
+    const api = fakeApi(() => baseState());
+    api.listDriveFolders.mockResolvedValue([
+      { id: "theirs", name: "Theirs", owner: "carol@gmail.com", can_edit: true },
+      { id: "fid", name: "Clients", owner: "me", can_edit: true },
+    ]);
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='ownership']");
+    await click("#own-give");
+    expect($("#add-title").textContent).toBe("Choose a folder you own to give away");
+    await click("#remote-list [data-folder='root']");
+    root.querySelector("#remote-list [data-folder='theirs']").click();
+    await flush();
+    await click("#add-next");
+    expect($("#add-error").textContent).toContain("don't own");
+    expect(visible("#choice-dialog")).toBe(false);
+
+    root.querySelector("#remote-list [data-folder='fid']").click();
+    await flush();
+    await click("#add-next");
+    expect(visible("#add-dialog")).toBe(false);
+    expect(visible("#choice-dialog")).toBe(true);
+    expect($("#choice-title").textContent).toBe('Give "Clients" to someone');
+    expect($("#choice-body").textContent).toContain("folder only, or of the folder and all its subfolders and files");
+    expect($("#choice-body").textContent).toContain("batches of 1000");
+    // The server checks the email; its error shows in the dialog, which stays open.
+    api.startTransfer.mockRejectedValueOnce(new Error("Enter the new owner's Google email address."));
+    await click("[data-choice='everything']");
+    expect($("#choice-error").textContent).toContain("email");
+    expect(visible("#choice-dialog")).toBe(true);
+    type("#own-email", "bob@gmail.com");
+    await click("[data-choice='everything']");
+    expect(api.startTransfer).toHaveBeenLastCalledWith("fid", "bob@gmail.com", "everything");
+    expect(visible("#choice-dialog")).toBe(false);
+  });
+
+  it("accepts an offer for the folder only, or cancels", async () => {
+    const api = fakeApi(() => baseState());
+    api.listIncoming.mockResolvedValue([{ id: "off1", name: "Photos", from: "alice@gmail.com", folder_pending: true }]);
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='ownership']");
+    expect($("[data-offer='off1']").textContent).toContain("From alice@gmail.com");
+    await click("[data-offer='off1'] [data-action='accept']");
+    expect($("#choice-title").textContent).toBe('Accept "Photos" from alice@gmail.com');
+    expect($("#choice-body").textContent).toContain("this folder only, or of the folder and all its subfolders and files");
+    await click("[data-choice='cancel']");
+    expect(api.acceptTransfer).not.toHaveBeenCalled();
+    await click("[data-offer='off1'] [data-action='accept']");
+    await click("[data-choice='folder_only']");
+    expect(api.acceptTransfer).toHaveBeenCalledWith("off1", "folder_only", "alice@gmail.com");
+  });
+
+  it("shows each transfer's progress, next batch and controls", async () => {
+    const api = fakeApi(() => baseState());
+    api.getOwnership.mockResolvedValue({
+      batch: 1000,
+      wait_min: 10,
+      jobs: [
+        job(),
+        job({ id: "j2", direction: "accept", email: "alice@gmail.com", status: "done", left: 0, done: 40, failed: 2, failures: [{ name: "x.pdf", reason: "permission denied" }] }),
+        job({ id: "j3", status: "paused", last_error: "Sign in to Google again to continue" }),
+      ],
+    });
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='ownership']");
+    const w = $("[data-job='j1']");
+    expect(w.textContent).toContain('Giving "Clients" to bob@gmail.com');
+    expect(w.textContent).toContain("2,000 of 2,600 requests sent");
+    expect(w.textContent).toContain("next batch at");
+    expect(w.querySelector("progress").getAttribute("value")).toBe("2000");
+    expect($("[data-job='j2']").textContent).toContain('Accepting "Clients" from alice@gmail.com');
+    expect($("[data-job='j2'] details").textContent).toContain("x.pdf: permission denied");
+    expect($("[data-job='j3']").textContent).toContain("Sign in to Google again");
+
+    await click("[data-job='j1'] [data-action='pause']");
+    expect(api.ownershipJobAction).toHaveBeenLastCalledWith("j1", "pause");
+    await click("[data-job='j3'] [data-action='resume']");
+    expect(api.ownershipJobAction).toHaveBeenLastCalledWith("j3", "resume");
+    await click("[data-job='j2'] [data-action='remove']");
+    expect(api.ownershipJobAction).toHaveBeenLastCalledWith("j2", "remove");
+    expect($("[data-job='j2'] [data-action='cancel']")).toBeNull();
+    expect($("#own-intro").textContent).toContain("one file at a time");
+  });
+});
+
+describe("UI-020 Google Drive-style layout", () => {
+  const MB = 1024 * 1024;
+  const transferring = (over = {}) => ({
+    stage: "transferring",
+    done: 100,
+    total: 2213,
+    bytes_done: 600 * MB,
+    bytes_total: 4000 * MB,
+    active: 3,
+    files: [
+      { path: "Shoot/A30A1703.jpg", upload: true, done: 1.2 * MB, total: 5.5 * MB },
+      { path: "Shoot/A30A1970.jpg", upload: true, done: 1.7 * MB, total: 4.6 * MB },
+      { path: "Shoot/A30A1840.jpg", upload: false, done: 1.5 * MB, total: 7.6 * MB },
+      { path: "Shoot/A30A1846.jpg", upload: true, done: 2 * MB, total: 3.2 * MB },
+    ],
+    queued: Array.from({ length: 40 }, (_, i) => ({ path: `Later/IMG_${i}.jpg`, upload: true, done: 0, total: 4 * MB })),
+    ...over,
+  });
+  const syncingPair = (progress, over = {}) => pair({ status: { state: "syncing", last: {}, last_sync_ms: null, last_error: null, progress }, ...over });
+
+  it("Home shows the sync status, the top three files and what needs attention", async () => {
+    const api = fakeApi(() => baseState({ pairs: [syncingPair(transferring())] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect(visible("#tab-home")).toBe(true);
+    expect($("#tab-home .status-title").textContent).toBe("Syncing…");
+    expect($("#tab-home .status-sub").textContent).toContain("2,113 files");
+    const rows = root.querySelectorAll("#home-files [data-xfer]");
+    expect(rows.length).toBe(3);
+    expect(rows[0].textContent).toContain("A30A1703.jpg");
+    expect(rows[0].textContent).toMatch(/5\.5 MB, 2\d% uploaded/);
+    expect(rows[2].textContent).toContain("downloaded");
+    expect(rows[0].querySelector("svg.ring").getAttribute("aria-label")).toMatch(/% uploaded/);
+    expect($("#home-attention").textContent).toContain("You're all caught up!");
+    await click("#home-view-all");
+    expect(visible("#tab-activity")).toBe(true);
+  });
+
+  it("shows errors like Drive's yellow banner and lists them under attention", async () => {
+    const api = fakeApi(() => baseState({ conflicts: 2, pairs: [pair()] })); // pair() is in error
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect($("#tab-home [data-action='view-errors']").textContent).toContain("1 error");
+    expect($("#home-attention").textContent).toContain("2 conflicts to review");
+    expect($("#home-attention").textContent).toContain("Safety stop");
+    await click("#tab-home [data-action='view-errors']");
+    expect(visible("#tab-folders")).toBe(true);
+  });
+
+  it("estimates time left from the transfer speed", async () => {
+    expect(etaText(600 * MB, 1 * MB)).toBe("10 minutes left");
+    expect(etaText(10 * MB, 1 * MB)).toBe("less than a minute left");
+    expect(etaText(7200 * MB, 1 * MB)).toBe("about 2 hours left");
+    expect(etaText(100, 0)).toBe("");
+  });
+
+  it("Sync activity lists moving and waiting files with Drive-style paging", async () => {
+    const api = fakeApi(() => baseState({ pairs: [syncingPair(transferring())] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='activity']");
+    let rows = root.querySelectorAll("#sa-rows tr");
+    expect(rows.length).toBe(25);
+    expect($("#sa-info").textContent).toBe("1–25 of 44");
+    expect(rows[0].textContent).toContain("A30A1703.jpg");
+    expect(rows[0].querySelector(".num").textContent).toBe("5.5 MB");
+    expect(rows[4].textContent).toContain("Upload will begin shortly");
+    expect(rows[4].querySelector("svg.ring.waiting")).not.toBeNull();
+    expect($("#sa-prev").disabled).toBe(true);
+    await click("#sa-next");
+    expect($("#sa-info").textContent).toBe("26–44 of 44");
+    expect($("#sa-next").disabled).toBe(true);
+    $("#sa-size").value = "50";
+    $("#sa-size").dispatchEvent(new Event("change"));
+    rows = root.querySelectorAll("#sa-rows tr");
+    expect(rows.length).toBe(44);
+    // The history table is still below.
+    expect($("#events")).not.toBeNull();
+  });
+
+  it("pauses and resumes all syncing from the top bar", async () => {
+    let paused = false;
+    const api = fakeApi(() => baseState({ paused }));
+    api.setPaused.mockImplementation(async (p) => {
+      paused = p;
+    });
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect($("#pause-all").getAttribute("aria-label")).toBe("Pause syncing");
+    await click("#pause-all");
+    expect(api.setPaused).toHaveBeenLastCalledWith(true);
+    expect($("#pause-all").getAttribute("aria-label")).toBe("Resume syncing");
+    expect($("#tab-home .status-title").textContent).toBe("Paused");
+    await click("#pause-all");
+    expect(api.setPaused).toHaveBeenLastCalledWith(false);
+  });
+
+  it("account menu shows the name, storage, and sign out / quit", async () => {
+    const api = fakeApi(() => baseState());
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect($("#avatar").textContent).toBe("M");
+    expect(visible("#account-menu")).toBe(false);
+    await click("#avatar");
+    expect(visible("#account-menu")).toBe(true);
+    expect($("#menu-hello").textContent).toBe("Hi, Mozadik Trueman!");
+    expect($("#storage-text").textContent).toBe("9% of 5.0 TB used");
+    await click("#manage-storage");
+    expect(api.openStorage).toHaveBeenCalled();
+    expect($("#account-menu #logout")).not.toBeNull();
+    expect($("#account-menu #quit")).not.toBeNull();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(visible("#account-menu")).toBe(false);
+  });
+
+  it("searches folders and files from the top bar", async () => {
+    const api = fakeApi(() => baseState({ pairs: [syncingPair(transferring()), pair({ id: "p2", remote_name: "Taxes", local_path: "/home/u/Taxes" })] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    type("#global-search", "a30a19");
+    $("#global-search").dispatchEvent(new Event("input"));
+    await flush();
+    expect(visible("#tab-activity")).toBe(true);
+    expect(root.querySelectorAll("#sa-rows tr").length).toBe(1);
+    expect($("#sa-rows").textContent).toContain("A30A1970.jpg");
+    type("#global-search", "taxes");
+    $("#global-search").dispatchEvent(new Event("input"));
+    expect(root.querySelectorAll("#pairs [data-pair]").length).toBe(1);
+    expect($("#pairs [data-pair]").dataset.pair).toBe("p2");
+  });
+
+  it("quick links and the sidebar's Add folder button", async () => {
+    const api = fakeApi(() => baseState());
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("#ql-drive");
+    expect(api.openDrive).toHaveBeenCalled();
+    await click("#ql-give");
+    expect(visible("#tab-ownership")).toBe(true);
+    await click("#add-pair");
+    expect(visible("#add-dialog")).toBe(true);
   });
 });

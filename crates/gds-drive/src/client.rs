@@ -7,10 +7,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use gds_core::remote::{Props, Remote, RemoteError, RemoteFile, FOLDER_MIME};
+use gds_core::ownership::SHARING_LIMIT;
+use gds_core::remote::{Meter, Props, Remote, RemoteError, RemoteFile, FOLDER_MIME};
+
+use crate::quota::{units_for, QuotaGate};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -41,6 +44,8 @@ pub struct ClientOptions {
     /// Bytes sent per upload request (a multiple of 256 KiB). A dropped connection
     /// costs at most one chunk: the upload resumes where Drive says it stopped.
     pub upload_chunk: u64,
+    /// Drive quota units this client may use per rolling minute (NET-022).
+    pub quota_units_per_min: u64,
 }
 
 /// Drive requires upload chunks to be multiples of this.
@@ -53,6 +58,7 @@ impl Default for ClientOptions {
             base_delay: Duration::from_secs(1),
             request_timeout: Duration::from_secs(60),
             upload_chunk: 16 * 1024 * 1024,
+            quota_units_per_min: crate::quota::DEFAULT_UNITS_PER_MIN,
         }
     }
 }
@@ -82,6 +88,15 @@ pub struct DriveUser {
     /// Email address.
     #[serde(default)]
     pub email_address: String,
+}
+
+/// Google storage use of the signed-in account (UI-020).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageQuota {
+    /// Bytes in use across Drive, Gmail and Photos.
+    pub usage: u64,
+    /// Total bytes available (None for unlimited plans).
+    pub limit: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -222,8 +237,9 @@ fn net_err(e: reqwest::Error) -> RemoteError {
 
 /// Streams `len` bytes of `f` from its current position without loading them into
 /// memory (30 parallel 16 MiB chunks would otherwise hold ~0.5 GB).
-fn file_body(f: tokio::fs::File, len: u64) -> reqwest::Body {
-    let stream = futures_util::stream::try_unfold((f, len), |(mut f, left)| async move {
+/// Each block read is counted on `meter` (UI-018).
+fn file_body(f: tokio::fs::File, len: u64, meter: Meter) -> reqwest::Body {
+    let stream = futures_util::stream::try_unfold((f, len, meter), |(mut f, left, meter)| async move {
         if left == 0 {
             return Ok::<_, std::io::Error>(None);
         }
@@ -236,7 +252,8 @@ fn file_body(f: tokio::fs::File, len: u64) -> reqwest::Body {
             ));
         }
         buf.truncate(n);
-        Ok(Some((buf, (f, left - n as u64))))
+        meter.add(n as u64);
+        Ok(Some((buf, (f, left - n as u64, meter))))
     });
     reqwest::Body::wrap_stream(stream)
 }
@@ -271,6 +288,8 @@ pub struct DriveClient<T> {
     upload: String,
     upload_origin: Option<url::Origin>,
     opts: ClientOptions,
+    /// Shared by all clones, so sync and ownership jobs share one budget.
+    quota: Arc<QuotaGate>,
 }
 
 impl<T> Clone for DriveClient<T> {
@@ -283,6 +302,7 @@ impl<T> Clone for DriveClient<T> {
             upload: self.upload.clone(),
             upload_origin: self.upload_origin.clone(),
             opts: self.opts,
+            quota: Arc::clone(&self.quota),
         }
     }
 }
@@ -325,6 +345,7 @@ impl<T: TokenProvider> DriveClient<T> {
             api: format!("{base}/drive/v3"),
             upload,
             upload_origin,
+            quota: Arc::new(QuotaGate::per_minute(opts.quota_units_per_min)),
             opts,
         })
     }
@@ -361,7 +382,12 @@ impl<T: TokenProvider> DriveClient<T> {
         &self.upload
     }
 
-    fn url(&self, base: &str, segments: &[&str]) -> Result<url::Url, RemoteError> {
+    /// The Drive v3 API base URL.
+    pub(crate) fn api_base(&self) -> &str {
+        &self.api
+    }
+
+    pub(crate) fn url(&self, base: &str, segments: &[&str]) -> Result<url::Url, RemoteError> {
         let mut u = url::Url::parse(base).map_err(io_err)?;
         u.path_segments_mut()
             .map_err(|()| io_err("bad base URL"))?
@@ -395,6 +421,11 @@ impl<T: TokenProvider> DriveClient<T> {
                 .await
                 .map_err(|e| RemoteError::Auth(e.to_string()))?;
             let mut rb = make(token).await?;
+            let units = rb
+                .try_clone()
+                .and_then(|b| b.build().ok())
+                .map_or(50, |r| units_for(r.method(), r.url()));
+            self.quota.take(units).await;
             if !transfer {
                 rb = rb.timeout(self.opts.request_timeout);
             }
@@ -430,6 +461,11 @@ impl<T: TokenProvider> DriveClient<T> {
                 }
                 StatusCode::UNAUTHORIZED => return Err(RemoteError::Auth(message)),
                 StatusCode::TOO_MANY_REQUESTS => last = RemoteError::RateLimited(message),
+                // The account's sharing limit (often its email limit) is not lifted
+                // by retrying for a minute: hand it to the caller at once (OWN-004).
+                StatusCode::FORBIDDEN if reason == "sharingRateLimitExceeded" => {
+                    return Err(RemoteError::RateLimited(format!("{SHARING_LIMIT}: {message}")));
+                }
                 StatusCode::FORBIDDEN if is_rate_reason(&reason) => last = RemoteError::RateLimited(message),
                 StatusCode::FORBIDDEN => return Err(RemoteError::Forbidden(message)),
                 StatusCode::NOT_FOUND => return Err(RemoteError::NotFound(message)),
@@ -441,7 +477,10 @@ impl<T: TokenProvider> DriveClient<T> {
         }
     }
 
-    async fn get_json<D: serde::de::DeserializeOwned>(&self, u: url::Url) -> Result<D, RemoteError> {
+    pub(crate) async fn get_json<D: serde::de::DeserializeOwned>(
+        &self,
+        u: url::Url,
+    ) -> Result<D, RemoteError> {
         let u = &u;
         let resp = self
             .execute(false, |tok| async move {
@@ -451,7 +490,7 @@ impl<T: TokenProvider> DriveClient<T> {
         resp.json::<D>().await.map_err(net_err)
     }
 
-    async fn send_json(
+    pub(crate) async fn send_json(
         &self,
         method: Method,
         u: url::Url,
@@ -478,6 +517,31 @@ impl<T: TokenProvider> DriveClient<T> {
         u.query_pairs_mut()
             .append_pair("fields", "user(displayName,emailAddress)");
         Ok(self.get_json::<About>(u).await?.user)
+    }
+
+    /// The account's storage use.
+    pub async fn storage_quota(&self) -> Result<StorageQuota, RemoteError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            #[serde(default)]
+            usage: Option<String>,
+            #[serde(default)]
+            limit: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct About {
+            storage_quota: Raw,
+        }
+        let mut u = self.url(&self.api, &["about"])?;
+        u.query_pairs_mut()
+            .append_pair("fields", "storageQuota(usage,limit)");
+        let q = self.get_json::<About>(u).await?.storage_quota;
+        Ok(StorageQuota {
+            usage: q.usage.and_then(|v| v.parse().ok()).unwrap_or(0),
+            limit: q.limit.and_then(|v| v.parse().ok()),
+        })
     }
 
     /// All items matching a Drive query (every page).
@@ -729,6 +793,7 @@ impl<T: TokenProvider> DriveClient<T> {
         u: url::Url,
         meta: serde_json::Value,
         local: &Path,
+        meter: &Meter,
     ) -> Result<RemoteFile, RemoteError> {
         let size = tokio::fs::metadata(local).await.map_err(io_err)?.len();
         let size_s = size.to_string();
@@ -761,7 +826,7 @@ impl<T: TokenProvider> DriveClient<T> {
                 "refusing untrusted upload URL returned by the server".into(),
             ));
         }
-        self.send_upload(&session, local, size).await
+        self.send_upload(&session, local, size, meter).await
     }
 
     /// Sends the file to an upload session in chunks. After a dropped connection or a
@@ -772,6 +837,7 @@ impl<T: TokenProvider> DriveClient<T> {
         session: &url::Url,
         local: &Path,
         size: u64,
+        meter: &Meter,
     ) -> Result<RemoteFile, RemoteError> {
         let chunk = (self.opts.upload_chunk / CHUNK_UNIT).max(1) * CHUNK_UNIT;
         let max = self.opts.max_attempts.max(1);
@@ -785,7 +851,7 @@ impl<T: TokenProvider> DriveClient<T> {
                 self.query_upload(session, size).await
             } else {
                 let end = (offset + chunk).min(size);
-                self.put_chunk(session, local, offset, end, size).await
+                self.put_chunk(session, local, offset, end, size, meter).await
             };
             let result = match sent {
                 // A dropped connection or server error: ask Drive what it stored.
@@ -852,7 +918,10 @@ impl<T: TokenProvider> DriveClient<T> {
         offset: u64,
         end: u64,
         size: u64,
+        meter: &Meter,
     ) -> Result<UploadState, RemoteError> {
+        // Bytes Drive already holds; a resent chunk counts up from here again.
+        meter.set(offset);
         let tok = self
             .tokens
             .token()
@@ -871,7 +940,7 @@ impl<T: TokenProvider> DriveClient<T> {
             f.seek(std::io::SeekFrom::Start(offset)).await.map_err(io_err)?;
             rb = rb
                 .header(CONTENT_RANGE, format!("bytes {offset}-{}/{size}", end - 1))
-                .body(file_body(f, len));
+                .body(file_body(f, len, meter.clone()));
         }
         let resp = rb.send().await.map_err(net_err)?;
         upload_reply(resp).await
@@ -943,7 +1012,7 @@ async fn upload_reply(resp: Response) -> Result<UploadState, RemoteError> {
 impl<T: TokenProvider> DriveClient<T> {
     /// Downloads into `dest`. If the connection drops part-way, continues from the
     /// bytes already written with a `Range` request (NET-020).
-    async fn download_resuming(&self, u: &url::Url, dest: &Path) -> Result<(), RemoteError> {
+    async fn download_resuming(&self, u: &url::Url, dest: &Path, meter: &Meter) -> Result<(), RemoteError> {
         let mut file = tokio::fs::File::create(dest).await.map_err(io_err)?;
         let mut written: u64 = 0;
         let mut failures: u32 = 0;
@@ -963,6 +1032,7 @@ impl<T: TokenProvider> DriveClient<T> {
                 file.set_len(0).await.map_err(io_err)?;
                 file.seek(std::io::SeekFrom::Start(0)).await.map_err(io_err)?;
                 written = 0;
+                meter.set(0);
             }
             let mut stream = resp.bytes_stream();
             let mut broke = None;
@@ -971,6 +1041,7 @@ impl<T: TokenProvider> DriveClient<T> {
                     Ok(c) => {
                         file.write_all(&c).await.map_err(io_err)?;
                         written += c.len() as u64;
+                        meter.set(written);
                     }
                     Err(e) => {
                         broke = Some(net_err(e));
@@ -1023,7 +1094,15 @@ impl<T: TokenProvider + 'static> Remote for DriveClient<T> {
         u.query_pairs_mut()
             .append_pair("alt", "media")
             .append_pair("supportsAllDrives", "true");
-        self.download_resuming(&u, dest).await
+        self.download_resuming(&u, dest, &Meter::new()).await
+    }
+
+    async fn download_metered(&self, id: &str, dest: &Path, meter: &Meter) -> Result<(), RemoteError> {
+        let mut u = self.url(&self.api, &["files", id])?;
+        u.query_pairs_mut()
+            .append_pair("alt", "media")
+            .append_pair("supportsAllDrives", "true");
+        self.download_resuming(&u, dest, meter).await
     }
 
     async fn create_folder(
@@ -1051,8 +1130,22 @@ impl<T: TokenProvider + 'static> Remote for DriveClient<T> {
         props: &Props,
     ) -> Result<RemoteFile, RemoteError> {
         let u = self.url(&self.upload, &["files"])?;
+        self.upload_metered(parent, name, local, modified_ms, props, &Meter::new())
+            .await
+    }
+
+    async fn upload_metered(
+        &self,
+        parent: &str,
+        name: &str,
+        local: &Path,
+        modified_ms: i64,
+        props: &Props,
+        meter: &Meter,
+    ) -> Result<RemoteFile, RemoteError> {
+        let u = self.url(&self.upload, &["files"])?;
         let meta = json!({"name": name, "parents": [parent], "modifiedTime": rfc3339_ms(modified_ms), "properties": props});
-        self.resumable(Method::POST, u, meta, local).await
+        self.resumable(Method::POST, u, meta, local, meter).await
     }
 
     async fn update(
@@ -1063,8 +1156,21 @@ impl<T: TokenProvider + 'static> Remote for DriveClient<T> {
         props: &Props,
     ) -> Result<RemoteFile, RemoteError> {
         let u = self.url(&self.upload, &["files", id])?;
+        self.update_metered(id, local, modified_ms, props, &Meter::new())
+            .await
+    }
+
+    async fn update_metered(
+        &self,
+        id: &str,
+        local: &Path,
+        modified_ms: i64,
+        props: &Props,
+        meter: &Meter,
+    ) -> Result<RemoteFile, RemoteError> {
+        let u = self.url(&self.upload, &["files", id])?;
         let meta = json!({"modifiedTime": rfc3339_ms(modified_ms), "properties": props});
-        self.resumable(Method::PATCH, u, meta, local).await
+        self.resumable(Method::PATCH, u, meta, local, meter).await
     }
 
     async fn trash(&self, id: &str, parent: Option<&str>) -> Result<(), RemoteError> {

@@ -234,6 +234,34 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | CRED-003 | Values embedded at build time from the repo `.env`, then a client saved by an older version, are used as fallbacks | unit | service.rs |
 | CRED-004 | Invalid or empty values are skipped, never used | unit | service.rs |
 
+## 6b. Ownership transfer (v0.2.0)
+
+Sources: Drive API "Transfer file ownership" (consumer accounts: `role=writer` + `pendingOwner=true`,
+then the recipient sets `role=owner` with `transferOwnership=true`; not for shared drives), Drive API
+usage limits (quota units), Drive "Resolve errors" (`sharingRateLimitExceeded` is linked to email
+limits), Google Cloud "Manage App Audience" (Testing: at most 100 test users; authorizations expire
+after 7 days).
+
+| ID | Requirement | Kind | Where |
+|---|---|---|---|
+| OWN-001 | "Everything" offers every item the sender owns in the tree (folders and files); items owned by others are left out and counted; nothing changes owner until accepted | integration | gds-core ownership.rs |
+| OWN-002 | "This folder only" offers just the folder | integration | gds-core ownership.rs |
+| OWN-003 | Work goes in batches (default 1000, never above 1000) with a wait between batches (default 10 min); both settable in Settings (1–1000, 1–1440 min) | integration + ui | gds-core ownership.rs, `src-tauri` service tests, ui.test.js |
+| OWN-004 | When Drive reports the sharing limit (`sharingRateLimitExceeded`), the client returns it at once (no quick retries), the job waits at least an hour and retries the same item; nothing is lost or marked failed | integration | gds-core ownership.rs, gds-drive ownership.rs |
+| OWN-005 | The recipient accepts every offered item in "Everything"; items not offered are skipped | integration | gds-core ownership.rs |
+| OWN-006 | Accepting "This folder only" leaves the rest offered, to accept later | integration | gds-core ownership.rs |
+| OWN-007 | A sign-in problem (incl. the 7-day expiry in Google's Testing mode) pauses the job with a message; signing in again resumes it | integration | gds-core ownership.rs, `src-tauri` ownership tests |
+| OWN-008 | If Drive ignores the request (e.g. Workspace↔personal), the job stops after the first item instead of sending thousands of emails | integration | gds-core ownership.rs |
+| OWN-009 | Jobs are saved and continue after a restart without redoing finished items | integration | gds-core ownership.rs |
+| OWN-010 | Items that fail are listed with the reason; the rest continue | integration | gds-core ownership.rs |
+| OWN-011 | Cancel stops all further requests; the email address is checked | integration | gds-core ownership.rs |
+| OWN-012 | Drive requests: offer = PATCH permission `{role: writer, pendingOwner: true}`; accept = PATCH own permission `{role: owner}` with `transferOwnership=true`; the recipient's permission is reused (also when inherited) or created as writer without an email; "offered to me" comes from `capabilities.canAcceptOwnership` and a folder property GD Sync sets | integration | gds-drive tests/ownership.rs |
+| OWN-013 | Pause and Cancel take effect before the next item, also in the middle of a batch | integration | gds-core ownership.rs |
+| OWN-014 | The app runs one job at a time in the background, keeps them on disk, and allows removing only finished, failed, cancelled or paused jobs | integration | `src-tauri` ownership tests |
+| OWN-015 | Ownership tab: give a folder (owned folders only; email; "This folder only" / "Folder and everything inside" confirmation, server errors shown in the dialog), offers to accept with the same two choices, and per-transfer progress, next batch time, failures, Pause / Resume / Cancel / Remove | ui | ui.test.js |
+| OWN-016 | End to end with two real personal Google accounts: give a 3-level folder with 1500 files, accept everything on the other account, check owners in Drive; check the emails received | manual | checklist |
+| NET-022 | Drive quota units are counted per request (read 5, list 100, edit 50, download 200) and one client stays under 250,000 units per rolling minute (Google allows 325,000 per user), waiting instead of going over; sync and ownership share the budget | integration | gds-drive tests/ownership.rs |
+
 ## 9. User interface (ISO 25010: interaction capability; WCAG 2.2 AA)
 
 | ID | Test | Type | Where |
@@ -246,6 +274,10 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | UI-013 | Activity tab pages through events newest first with 50 / 100 / 300 per page, Previous / Next and a page count; the choice is kept | ui + integration | ui.test.js, `src-tauri` runner tests |
 | UI-014 | Each syncing folder shows a live status line (stage, counts, data left, transfers running) and a progress bar | ui | ui.test.js |
 | UI-015 | A "Skipped" notice for the same file and reason appears once in Activity, not on every re-check (also after a restart) | integration | `src-tauri` runner tests |
+| UI-017 | Tauri's isolation iframe (`#__tauri_isolation__`) is hidden by the app's own stylesheet, so no empty box appears in production builds where the strict CSP blocks Tauri's runtime style | ui + manual | ui.test.js; checklist (release build, every tab) |
+| UI-018 | While files transfer, each syncing folder lists the files moving now (up to 8, then "+ N more"): direction, file name, its folder, bytes moved of size with percent, and a bar; uploads and downloads count real bytes (resent chunks count up from what Drive already holds) and refresh about every 0.4 s even when nothing finishes; overall bytes include files still moving | integration + ui | progress.rs, client.rs (net_019), ui.test.js |
+| UI-019 | Conflicts tab (count badge) lists each conflict with both versions (device, size, time; "Show in folder" reveals without opening). Keep newer deletes only the saved older copy; Keep older (confirmed) puts it back stamped newest so it syncs everywhere, leaving no temp file; Keep both moves it next to the file as "name (from DEVICE).ext" (numbered if taken); "Keep the newer version of all" (confirmed). Paths outside the mirrored folder or recovery folder are refused. Records survive restarts, vanish when the saved copy is cleaned up, and conflicts from before this version are rebuilt from the activity log | integration + ui | engine.rs, `src-tauri` conflicts tests, ui.test.js |
+| UI-020 | Google Drive-style layout: sidebar (Add folder button; Home, Sync activity, Folders, Ownership, Conflicts, Devices, Settings), top bar (search, pause/resume all, settings, account menu with name, storage use, Manage storage, Sync now, Sign out, Quit). Home: "Syncing…" with files left and time left from the measured speed, yellow "N errors · View" banner, the top 3 moving files with ring progress, "You're all caught up!" or what needs attention, quick links (Add folder, Open Drive web, Give a folder, Preferences). Sync activity: every moving and waiting file (Name, File size, ring Status; "Upload will begin shortly") with 25/50/100 rows per page and first/previous/next/last, then History. Search filters folders, files and history. Pause stops all folders and survives restarts | ui + integration | ui.test.js, progress.rs, `src-tauri` runner tests |
 | UI-005 | Settings form sends all values; server-side errors are shown next to the form | ui | ui.test.js |
 | UI-006 | Activity table shows time, folder, action, file and device | ui | ui.test.js |
 | UI-007 | Devices tab marks this computer | ui | ui.test.js |

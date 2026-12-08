@@ -4,6 +4,34 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Counts the bytes one transfer has moved so far, for per-file progress (UI-018).
+/// Cheap to clone; all clones share one counter.
+#[derive(Debug, Clone, Default)]
+pub struct Meter(Arc<AtomicU64>);
+
+impl Meter {
+    /// A new meter at zero.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Sets the byte count (e.g. after resuming at an offset).
+    pub fn set(&self, n: u64) {
+        self.0.store(n, Ordering::Relaxed);
+    }
+    /// Adds `n` bytes.
+    pub fn add(&self, n: u64) {
+        self.0.fetch_add(n, Ordering::Relaxed);
+    }
+    /// Bytes moved so far.
+    #[must_use]
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 /// MIME type of Drive folders.
 pub const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
@@ -144,6 +172,42 @@ pub trait Remote: Send + Sync {
         modified_ms: i64,
         props: &Props,
     ) -> impl Future<Output = Result<RemoteFile, RemoteError>> + Send;
+    /// [`Self::download_to`], reporting bytes written to `meter` as they arrive.
+    /// The default reports nothing until the end.
+    fn download_metered(
+        &self,
+        id: &str,
+        dest: &Path,
+        meter: &Meter,
+    ) -> impl Future<Output = Result<(), RemoteError>> + Send {
+        let _ = meter;
+        self.download_to(id, dest)
+    }
+    /// [`Self::upload`], reporting bytes sent to `meter`.
+    fn upload_metered(
+        &self,
+        parent: &str,
+        name: &str,
+        local: &Path,
+        modified_ms: i64,
+        props: &Props,
+        meter: &Meter,
+    ) -> impl Future<Output = Result<RemoteFile, RemoteError>> + Send {
+        let _ = meter;
+        self.upload(parent, name, local, modified_ms, props)
+    }
+    /// [`Self::update`], reporting bytes sent to `meter`.
+    fn update_metered(
+        &self,
+        id: &str,
+        local: &Path,
+        modified_ms: i64,
+        props: &Props,
+        meter: &Meter,
+    ) -> impl Future<Output = Result<RemoteFile, RemoteError>> + Send {
+        let _ = meter;
+        self.update(id, local, modified_ms, props)
+    }
     /// Moves an item to the trash (or removes it from `parent` if trashing is not allowed).
     fn trash(&self, id: &str, parent: Option<&str>) -> impl Future<Output = Result<(), RemoteError>> + Send;
 }

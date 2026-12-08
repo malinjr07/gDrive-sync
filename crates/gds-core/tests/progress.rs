@@ -133,3 +133,65 @@ async fn perf_006_identical_large_files_are_matched_without_transfer() {
     assert_eq!(res.identical, 4);
     assert_eq!(res.uploaded + res.downloaded, 0);
 }
+
+/// UI-018: while transfers run, progress lists each file with its direction and
+/// bytes moved, refreshed even when no transfer finishes.
+#[tokio::test]
+async fn ui_018_progress_lists_each_running_file_with_bytes() {
+    let r = FakeRemote::new();
+    r.slow_transfers(60); // each transfer takes ~600 ms
+    let mut e = Env::new(&r, "pc");
+    let seen = collect(&mut e);
+    e.write("one.bin", &"1".repeat(1000), r.now_ms() - HOUR);
+    e.write("two.bin", &"2".repeat(400), r.now_ms() - HOUR);
+    r.web_put(gds_core::testing::ROOT, "down.bin", &[7u8; 800], "Ana");
+    let res = e.sync().await;
+    assert_eq!((res.uploaded, res.downloaded), (2, 1));
+
+    let seen = seen.lock().unwrap().clone();
+    let mid = seen
+        .iter()
+        .filter(|p| p.stage == Stage::Transferring)
+        .find(|p| p.files.len() == 3 && p.files.iter().all(|f| f.done > 0))
+        .expect("a report while all three files are moving");
+    let one = mid.files.iter().find(|f| f.path == "one.bin").unwrap();
+    assert!(one.upload);
+    assert_eq!((one.done, one.total), (500, 1000));
+    let down = mid.files.iter().find(|f| f.path == "down.bin").unwrap();
+    assert!(!down.upload);
+    assert_eq!((down.done, down.total), (400, 800));
+    // Overall bytes include the bytes of files still moving.
+    assert_eq!(mid.bytes_done, 500 + 200 + 400);
+}
+
+/// UI-020: files waiting for a free transfer slot are listed too ("Upload will
+/// begin shortly"), so the Sync activity page can show the whole queue.
+#[tokio::test]
+async fn ui_020_waiting_files_are_listed() {
+    let r = FakeRemote::new();
+    r.slow_transfers(5);
+    let mut e = Env::new(&r, "pc");
+    e.syncer.limits = gds_core::engine::TransferLimits {
+        files: 1,
+        bytes: 1,
+        hard_cap: 1,
+    };
+    let seen = collect(&mut e);
+    for i in 0..4 {
+        e.write(&format!("f{i}.txt"), "data", r.now_ms() - HOUR);
+    }
+    e.sync().await;
+    let seen = seen.lock().unwrap().clone();
+    let first = seen
+        .iter()
+        .find(|p| p.stage == Stage::Transferring && !p.files.is_empty())
+        .unwrap();
+    assert_eq!(first.files.len(), 1, "one at a time");
+    assert_eq!(first.queued.len(), 3, "the other three wait");
+    assert!(first
+        .queued
+        .iter()
+        .all(|f| f.upload && f.done == 0 && f.total == 4));
+    let last = seen.iter().rfind(|p| p.stage == Stage::Transferring).unwrap();
+    assert!(last.queued.is_empty());
+}

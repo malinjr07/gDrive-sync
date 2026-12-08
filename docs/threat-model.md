@@ -31,4 +31,7 @@ Method: STRIDE over the data flows below. Review on every release (SEC-025).
 | Denial of service | Huge listings or names crash the app | Bounded handling; no panics on input | SEC-022 |
 | Denial of service | Mass deletion after a disk is unplugged | Safety stop | SAFE-001..003 |
 | Elevation of privilege | XSS in UI from file names then IPC abuse | Text-only rendering, CSP, frozen prototypes | SEC-007, SEC-013 |
+| Elevation of privilege | Script in the UI gives away the user's folders | Ownership commands only via the isolation allow-list; text-only rendering and CSP keep untrusted text from running; every transfer needs an explicit two-button confirmation; nothing moves until the recipient accepts; transfers can be cancelled | SEC-007, OWN-011, OWN-015 |
+| Tampering | A shared folder's "offered to you" property is forged by someone else | It only lists the folder; accepting still needs the user's confirmation and Drive's own `canAcceptOwnership`; items not offered are skipped | OWN-005, OWN-012 |
+| Denial of service | Thousands of ownership emails get the account rate-limited or flagged | Batches of at most 1000 with a wait; one-hour pause on `sharingRateLimitExceeded`; stop after the first item if Drive ignores the request; quota pacing | OWN-003, OWN-004, OWN-008, NET-022 |
 | Supply chain | Vulnerable or malicious dependency | cargo-audit, cargo-deny, npm audit, lock files | SEC-016..018 |

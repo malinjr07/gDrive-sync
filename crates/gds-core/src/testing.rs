@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use md5::{Digest, Md5};
 
-use crate::remote::{Props, Remote, RemoteError, RemoteFile, FOLDER_MIME, SHORTCUT_MIME};
+use crate::remote::{Meter, Props, Remote, RemoteError, RemoteFile, FOLDER_MIME, SHORTCUT_MIME};
 
 /// Root folder ID of every fake Drive.
 pub const ROOT: &str = "root";
@@ -538,6 +538,51 @@ impl Remote for FakeRemote {
         self.put_from_path(Some(id), "", "", local, modified_ms, props)
     }
 
+    async fn download_metered(&self, id: &str, dest: &Path, meter: &Meter) -> Result<(), RemoteError> {
+        let size = self
+            .inner
+            .lock()
+            .unwrap()
+            .content
+            .get(id)
+            .map_or(0, |b| b.len() as u64);
+        meter.set(size / 2);
+        self.download_to(id, dest).await?;
+        meter.set(size);
+        Ok(())
+    }
+
+    async fn upload_metered(
+        &self,
+        parent: &str,
+        name: &str,
+        local: &Path,
+        modified_ms: i64,
+        props: &Props,
+        meter: &Meter,
+    ) -> Result<RemoteFile, RemoteError> {
+        let size = std::fs::metadata(local).map_or(0, |m| m.len());
+        meter.set(size / 2);
+        let f = self.upload(parent, name, local, modified_ms, props).await?;
+        meter.set(size);
+        Ok(f)
+    }
+
+    async fn update_metered(
+        &self,
+        id: &str,
+        local: &Path,
+        modified_ms: i64,
+        props: &Props,
+        meter: &Meter,
+    ) -> Result<RemoteFile, RemoteError> {
+        let size = std::fs::metadata(local).map_or(0, |m| m.len());
+        meter.set(size / 2);
+        let f = self.update(id, local, modified_ms, props).await?;
+        meter.set(size);
+        Ok(f)
+    }
+
     async fn trash(&self, id: &str, _parent: Option<&str>) -> Result<(), RemoteError> {
         let mut g = self.inner.lock().unwrap();
         Self::count_op(&mut g)?;
@@ -550,5 +595,290 @@ impl Remote for FakeRemote {
             .ok_or_else(|| RemoteError::NotFound(id.to_string()))?;
         f.trashed = true;
         Ok(())
+    }
+}
+
+/// A fake Drive for ownership-transfer tests (OWN-*). Two accounts share one
+/// store; `as_user` gives a view signed in as one of them.
+#[derive(Clone, Default)]
+pub struct FakeOwnership {
+    inner: Arc<Mutex<OwnInner>>,
+    me: String,
+}
+
+#[derive(Default)]
+struct OwnInner {
+    items: BTreeMap<String, OwnNode>,
+    /// Edits (offers and accepts) made so far.
+    edits: u64,
+    /// After this many offers, Drive answers "sharing limit" once.
+    sharing_limit_after: Option<u64>,
+    /// Drive silently ignores pendingOwner.
+    ignore_pending: bool,
+    /// The next call fails with this (then it is cleared).
+    fail_next: Option<RemoteError>,
+    /// Folders tagged as offered: (folder, email).
+    tags: Vec<(String, String)>,
+    /// Emails sent to recipients (sharing with notify).
+    emails: u64,
+}
+
+#[derive(Clone)]
+struct OwnNode {
+    name: String,
+    is_folder: bool,
+    parent: Option<String>,
+    owner: String,
+    /// email -> (role, pending)
+    perms: BTreeMap<String, (String, bool)>,
+}
+
+/// A user's permission ID in the fake: "perm-" + email.
+#[must_use]
+pub fn fake_perm(email: &str) -> String {
+    format!("perm-{email}")
+}
+
+fn email_of(perm: &str) -> String {
+    perm.trim_start_matches("perm-").to_string()
+}
+
+impl FakeOwnership {
+    /// An empty Drive viewed by `me`.
+    #[must_use]
+    pub fn new(me: &str) -> Self {
+        Self {
+            inner: Arc::default(),
+            me: me.to_string(),
+        }
+    }
+
+    /// The same Drive, viewed by another account.
+    #[must_use]
+    pub fn as_user(&self, me: &str) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            me: me.to_string(),
+        }
+    }
+
+    /// Adds an item owned by `owner` under `parent`; returns its ID (= its name).
+    pub fn add(&self, id: &str, parent: Option<&str>, is_folder: bool, owner: &str) -> String {
+        let mut g = self.inner.lock().unwrap();
+        g.items.insert(
+            id.to_string(),
+            OwnNode {
+                name: id.to_string(),
+                is_folder,
+                parent: parent.map(str::to_string),
+                owner: owner.to_string(),
+                perms: BTreeMap::new(),
+            },
+        );
+        id.to_string()
+    }
+
+    /// Who owns `id`.
+    pub fn owner(&self, id: &str) -> String {
+        self.inner.lock().unwrap().items[id].owner.clone()
+    }
+
+    /// Whether `email` is pending owner of `id`.
+    pub fn pending(&self, id: &str, email: &str) -> bool {
+        self.inner.lock().unwrap().items[id]
+            .perms
+            .get(email)
+            .is_some_and(|p| p.1)
+    }
+
+    /// Edits so far.
+    pub fn edits(&self) -> u64 {
+        self.inner.lock().unwrap().edits
+    }
+
+    /// Notification emails sent so far.
+    pub fn emails(&self) -> u64 {
+        self.inner.lock().unwrap().emails
+    }
+
+    /// Makes Drive report its sharing limit once, after `n` more offers.
+    pub fn sharing_limit_after(&self, n: u64) {
+        let mut g = self.inner.lock().unwrap();
+        g.sharing_limit_after = Some(g.edits + n);
+    }
+
+    /// Makes Drive silently ignore pendingOwner.
+    pub fn ignore_pending(&self) {
+        self.inner.lock().unwrap().ignore_pending = true;
+    }
+
+    /// Makes the next call fail with `e`.
+    pub fn fail_next(&self, e: RemoteError) {
+        self.inner.lock().unwrap().fail_next = Some(e);
+    }
+
+    fn take_fail(g: &mut OwnInner) -> Result<(), RemoteError> {
+        g.fail_next.take().map_or(Ok(()), Err)
+    }
+
+    /// Whether `email` can see `id` (owner, or a permission here or above).
+    fn sees(g: &OwnInner, id: &str, email: &str) -> bool {
+        let mut cur = Some(id.to_string());
+        while let Some(c) = cur {
+            let Some(n) = g.items.get(&c) else { return false };
+            if n.owner == email || n.perms.contains_key(email) {
+                return true;
+            }
+            cur = n.parent.clone();
+        }
+        false
+    }
+
+    fn view(&self, id: &str, n: &OwnNode) -> crate::ownership::OwnItem {
+        crate::ownership::OwnItem {
+            id: id.to_string(),
+            name: n.name.clone(),
+            is_folder: n.is_folder,
+            owned_by_me: n.owner == self.me,
+            me_pending: Some(n.perms.get(&self.me).is_some_and(|p| p.1)),
+            owner: Some(n.owner.clone()),
+        }
+    }
+}
+
+impl crate::ownership::OwnershipApi for FakeOwnership {
+    async fn item(&self, id: &str) -> Result<crate::ownership::OwnItem, RemoteError> {
+        let mut g = self.inner.lock().unwrap();
+        Self::take_fail(&mut g)?;
+        if !Self::sees(&g, id, &self.me) {
+            return Err(RemoteError::NotFound(id.to_string()));
+        }
+        Ok(self.view(id, &g.items[id]))
+    }
+
+    async fn children(&self, folder_id: &str) -> Result<Vec<crate::ownership::OwnItem>, RemoteError> {
+        let mut g = self.inner.lock().unwrap();
+        Self::take_fail(&mut g)?;
+        if !Self::sees(&g, folder_id, &self.me) {
+            return Err(RemoteError::NotFound(folder_id.to_string()));
+        }
+        Ok(g.items
+            .iter()
+            .filter(|(_, n)| n.parent.as_deref() == Some(folder_id))
+            .map(|(id, n)| self.view(id, n))
+            .collect())
+    }
+
+    async fn recipient_permission(
+        &self,
+        file_id: &str,
+        email: &str,
+        notify: bool,
+    ) -> Result<String, RemoteError> {
+        let mut g = self.inner.lock().unwrap();
+        Self::take_fail(&mut g)?;
+        let n = g
+            .items
+            .get_mut(file_id)
+            .ok_or_else(|| RemoteError::NotFound(file_id.to_string()))?;
+        n.perms
+            .entry(email.to_string())
+            .or_insert(("writer".into(), false));
+        if notify {
+            g.emails += 1;
+        }
+        g.edits += 1;
+        Ok(fake_perm(email))
+    }
+
+    async fn offer(&self, file_id: &str, perm_id: &str) -> Result<(), RemoteError> {
+        let mut g = self.inner.lock().unwrap();
+        Self::take_fail(&mut g)?;
+        if g.sharing_limit_after.is_some_and(|n| g.edits >= n) {
+            g.sharing_limit_after = None;
+            return Err(RemoteError::RateLimited(format!(
+                "{}: Sorry, you have exceeded your sharing quota.",
+                crate::ownership::SHARING_LIMIT
+            )));
+        }
+        let me = self.me.clone();
+        let ignore = g.ignore_pending;
+        let n = g
+            .items
+            .get_mut(file_id)
+            .ok_or_else(|| RemoteError::NotFound(file_id.to_string()))?;
+        if n.owner != me {
+            return Err(RemoteError::Forbidden(
+                "only the owner can transfer ownership".into(),
+            ));
+        }
+        // Only a permission directly on this item counts (no inheritance here).
+        let Some(p) = n.perms.get_mut(&email_of(perm_id)) else {
+            return Err(RemoteError::NotFound(format!("permission {perm_id}")));
+        };
+        if !ignore {
+            p.1 = true;
+        }
+        g.edits += 1;
+        g.emails += 1;
+        Ok(())
+    }
+
+    async fn is_pending(&self, file_id: &str, perm_id: &str) -> Result<bool, RemoteError> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.items
+            .get(file_id)
+            .and_then(|n| n.perms.get(&email_of(perm_id)))
+            .is_some_and(|p| p.1))
+    }
+
+    async fn my_permission_id(&self) -> Result<String, RemoteError> {
+        let mut g = self.inner.lock().unwrap();
+        Self::take_fail(&mut g)?;
+        Ok(fake_perm(&self.me))
+    }
+
+    async fn accept(&self, file_id: &str, my_perm: &str) -> Result<(), RemoteError> {
+        let mut g = self.inner.lock().unwrap();
+        Self::take_fail(&mut g)?;
+        let me = email_of(my_perm);
+        let n = g
+            .items
+            .get_mut(file_id)
+            .ok_or_else(|| RemoteError::NotFound(file_id.to_string()))?;
+        if !n.perms.get(&me).is_some_and(|p| p.1) {
+            return Err(RemoteError::Forbidden("no pending ownership request".into()));
+        }
+        let old = std::mem::replace(&mut n.owner, me.clone());
+        n.perms.remove(&me);
+        n.perms.insert(old, ("writer".into(), false));
+        g.edits += 1;
+        Ok(())
+    }
+
+    async fn tag_offer(&self, folder_id: &str, email: &str) -> Result<(), RemoteError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .tags
+            .push((folder_id.to_string(), email.to_string()));
+        Ok(())
+    }
+
+    async fn incoming(&self) -> Result<Vec<crate::ownership::Incoming>, RemoteError> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.tags
+            .iter()
+            .filter(|(_, e)| *e == self.me)
+            .filter_map(|(id, _)| {
+                let n = g.items.get(id)?;
+                Some(crate::ownership::Incoming {
+                    id: id.clone(),
+                    name: n.name.clone(),
+                    from: Some(n.owner.clone()),
+                    folder_pending: n.perms.get(&self.me).is_some_and(|p| p.1),
+                })
+            })
+            .collect())
     }
 }

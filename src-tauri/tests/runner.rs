@@ -178,6 +178,7 @@ async fn ui_013_activity_pages_newest_first() {
             path: format!("e{i}"),
             device: None,
             detail: None,
+            conflict: None,
         });
     }
     let p1 = runner.activity_page(0, 50);
@@ -205,6 +206,7 @@ async fn ui_015_repeated_skip_notices_are_shown_once_even_after_restart() {
         path: path.into(),
         device: None,
         detail: Some("another item in this Drive folder has the same name; only the newest is synced".into()),
+        conflict: None,
     };
     let runner = Runner::new(data.clone(), mk());
     for _ in 0..3 {
@@ -355,4 +357,24 @@ async fn pair_013_drive_path_is_shown_and_follows_moves() {
     assert_eq!(saved.pairs[0].remote_path, ["My Drive", "Archive", "Reels 2025"]);
     assert_eq!(saved.pairs[0].remote_name, "Reels 2025");
     assert_eq!(runner.status()["p1"].state, "idle");
+}
+
+/// UI-020: the toolbar's pause stops all syncing until it is turned off.
+#[tokio::test]
+async fn ui_020_global_pause_stops_every_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = one_pair(dir.path());
+    let mut cfg = Config::load_or_init(&data, "pc").unwrap();
+    cfg.paused = true;
+    cfg.save(&data).unwrap();
+    let fake = FakeRemote::new();
+    fake.web_put(ROOT, "a.txt", b"a", "Alice");
+    let remote = WithChanges {
+        inner: fake.clone(),
+        pending: Arc::new(AtomicUsize::new(0)),
+    };
+    let runner = Runner::new(data.clone(), remote);
+    runner.cycle(true).await;
+    assert_eq!(runner.status()["p1"].state, "paused");
+    assert!(!dir.path().join("mirror/a.txt").exists());
 }

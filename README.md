@@ -22,7 +22,17 @@ JavaScript.
   stops instead of deleting everything on the other side.
 - **Google Docs, Sheets and Slides** appear as small `.gdlink.html` files that open the document.
 
-Planned: recursive **ownership transfer** of a whole folder tree (phase 2), then Android and iOS.
+- **Give a whole folder tree to another Google account (v0.2.0).** Google transfers ownership one
+  item at a time, so giving away a folder normally leaves everything inside it with you. In the
+  **Ownership** tab, pick a folder you own and the new owner's email, then choose *this folder only* or
+  *the folder and everything inside*. GD Sync sends a request for every item you own in it. The new
+  owner sees the offer in their own GD Sync (or Google Drive) and accepts the folder only or
+  everything, the same way. Requests go out in batches (1000 by default, with a 10-minute wait in
+  between, both adjustable in Settings) to stay under Google's sharing limits; transfers resume after
+  restarts and sign-ins. Ownership moves only between personal Google accounts (or within one
+  Workspace organisation), and never for items in shared drives.
+
+Planned: Android and iOS.
 
 ## Google setup (about ten minutes, once)
 
@@ -34,6 +44,13 @@ files travel only between each computer and Google.
    `.../auth/drive`, and add your Google account as a test user. Then **Publish app** so sign-ins do not
    expire after 7 days (an unverified app shows a warning screen and allows up to 100 users, which is
    fine for personal use).
+
+   While the app stays in **Testing**: only the (at most 100) test users can sign in, so add the
+   account that will *receive* a folder as a test user too; and Google signs everyone out after
+   7 days. GD Sync then pauses syncing and ownership transfers and carries on after you sign in again.
+   API quotas are the same in Testing and in production: 325,000 quota units per minute per user and
+   1,000,000 per project (a change costs 50 units, a listing 100). GD Sync keeps itself to 250,000
+   units per minute per user.
 3. **Credentials → Create credentials → OAuth client ID → Desktop app.** Copy the client ID and secret.
 4. Copy `.env.example` to `.env` in the project folder and fill in `GOOGLE_CLIENT_ID` and
    `GOOGLE_CLIENT_SECRET`. They are built into the app, so users only ever see **Sign in with Google**.

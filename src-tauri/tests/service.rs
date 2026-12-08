@@ -85,6 +85,8 @@ async fn sec_010_inputs_validated_in_rust() {
             interval_secs: 30,
             parallel_files: 30,
             parallel_mb: 100,
+            ownership_batch: 1000,
+            ownership_wait_min: 10,
         },
         SettingsInput {
             device_name: "pc".into(),
@@ -93,6 +95,8 @@ async fn sec_010_inputs_validated_in_rust() {
             interval_secs: 30,
             parallel_files: 30,
             parallel_mb: 100,
+            ownership_batch: 1000,
+            ownership_wait_min: 10,
         },
         SettingsInput {
             device_name: "pc".into(),
@@ -101,6 +105,8 @@ async fn sec_010_inputs_validated_in_rust() {
             interval_secs: 30,
             parallel_files: 30,
             parallel_mb: 100,
+            ownership_batch: 1000,
+            ownership_wait_min: 10,
         },
         SettingsInput {
             device_name: "pc".into(),
@@ -109,6 +115,8 @@ async fn sec_010_inputs_validated_in_rust() {
             interval_secs: 1,
             parallel_files: 30,
             parallel_mb: 100,
+            ownership_batch: 1000,
+            ownership_wait_min: 10,
         },
     ];
     for b in bad {
@@ -142,6 +150,8 @@ async fn sec_010_recovery_cannot_overlap_a_pair() {
         interval_secs: 30,
         parallel_files: 30,
         parallel_mb: 100,
+        ownership_batch: 1000,
+        ownership_wait_min: 10,
     };
     assert!(apply_settings(&mut cfg, s, Os::current()).is_err());
 }
@@ -277,6 +287,8 @@ fn xfer_007_parallel_settings_are_validated_and_saved() {
         interval_secs: 30,
         parallel_files: f,
         parallel_mb: m,
+        ownership_batch: 1000,
+        ownership_wait_min: 10,
     };
     for (f, m) in [(0, 100), (101, 100), (30, 0), (30, 5000)] {
         assert!(
