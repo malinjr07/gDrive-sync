@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use gds_core::remote::{Props, Remote, RemoteError, RemoteFile, FOLDER_MIME};
-use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::AuthError;
 
@@ -38,7 +38,13 @@ pub struct ClientOptions {
     pub base_delay: Duration,
     /// Timeout for metadata requests; also the idle-read timeout for transfers.
     pub request_timeout: Duration,
+    /// Bytes sent per upload request (a multiple of 256 KiB). A dropped connection
+    /// costs at most one chunk: the upload resumes where Drive says it stopped.
+    pub upload_chunk: u64,
 }
+
+/// Drive requires upload chunks to be multiples of this.
+const CHUNK_UNIT: u64 = 256 * 1024;
 
 impl Default for ClientOptions {
     fn default() -> Self {
@@ -46,6 +52,7 @@ impl Default for ClientOptions {
             max_attempts: 6,
             base_delay: Duration::from_secs(1),
             request_timeout: Duration::from_secs(60),
+            upload_chunk: 16 * 1024 * 1024,
         }
     }
 }
@@ -177,9 +184,73 @@ fn io_err(e: impl std::fmt::Display) -> RemoteError {
     RemoteError::Other(e.to_string())
 }
 
+/// A network error with its whole cause chain ("error sending request: connection
+/// reset by peer"), never the URL. reqwest's own text stops at the first line,
+/// which hides why a transfer failed (NET-019).
+fn net_err(e: reqwest::Error) -> RemoteError {
+    let e = e.without_url();
+    let mut msg = e.to_string();
+    if e.is_timeout() && !msg.contains("timed out") {
+        msg.push_str(": timed out");
+    }
+    let mut src = std::error::Error::source(&e);
+    while let Some(s) = src {
+        let part = s.to_string();
+        if !part.is_empty() && !msg.contains(&part) {
+            msg.push_str(": ");
+            msg.push_str(&part);
+        }
+        src = std::error::Error::source(s);
+    }
+    RemoteError::Network(msg)
+}
+
+/// Streams `len` bytes of `f` from its current position without loading them into
+/// memory (30 parallel 16 MiB chunks would otherwise hold ~0.5 GB).
+fn file_body(f: tokio::fs::File, len: u64) -> reqwest::Body {
+    let stream = futures_util::stream::try_unfold((f, len), |(mut f, left)| async move {
+        if left == 0 {
+            return Ok::<_, std::io::Error>(None);
+        }
+        let mut buf = vec![0u8; usize::try_from(left.min(256 * 1024)).unwrap_or(256 * 1024)];
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "file got shorter while uploading",
+            ));
+        }
+        buf.truncate(n);
+        Ok(Some((buf, (f, left - n as u64))))
+    });
+    reqwest::Body::wrap_stream(stream)
+}
+
+/// What Drive said about an upload session.
+enum UploadState {
+    /// Bytes `0..n` are stored; send the rest.
+    Partial(u64),
+    /// The upload is complete.
+    Done(Box<FileJson>),
+}
+
+/// The next byte Drive wants, from a 308 reply's `Range: bytes=0-N` header.
+fn next_offset(resp: &Response) -> u64 {
+    resp.headers()
+        .get(RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit('-').next())
+        .and_then(|n| n.trim().parse::<u64>().ok())
+        .map_or(0, |last| last + 1)
+}
+
 /// Drive client. Cheap to clone.
 pub struct DriveClient<T> {
     http: reqwest::Client,
+    /// Uploads and downloads: HTTP/1.1, one connection per transfer, so one dropped
+    /// connection cannot fail every parallel transfer at once (HTTP/2 would carry
+    /// them all on a single connection).
+    xfer: reqwest::Client,
     tokens: Arc<T>,
     api: String,
     upload: String,
@@ -191,6 +262,7 @@ impl<T> Clone for DriveClient<T> {
     fn clone(&self) -> Self {
         Self {
             http: self.http.clone(),
+            xfer: self.xfer.clone(),
             tokens: Arc::clone(&self.tokens),
             api: self.api.clone(),
             upload: self.upload.clone(),
@@ -217,10 +289,23 @@ impl<T: TokenProvider> DriveClient<T> {
             .read_timeout(opts.request_timeout)
             .build()
             .map_err(|e| RemoteError::Other(e.to_string()))?;
+        let xfer = reqwest::Client::builder()
+            .https_only(https_only)
+            .user_agent(concat!("gd-sync/", env!("CARGO_PKG_VERSION")))
+            .http1_only()
+            // (Drive answers an unfinished chunk with 308 and no Location; reqwest only
+            // follows redirects that have one, and drops the token across hosts.)
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(opts.request_timeout.saturating_mul(2))
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|e| RemoteError::Other(e.to_string()))?;
         let upload = format!("{base}/upload/drive/v3");
         let upload_origin = url::Url::parse(&upload).ok().map(|u| u.origin());
         Ok(Self {
             http,
+            xfer,
             tokens,
             api: format!("{base}/drive/v3"),
             upload,
@@ -301,7 +386,7 @@ impl<T: TokenProvider> DriveClient<T> {
             let resp = match rb.send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    last = RemoteError::Network(e.without_url().to_string());
+                    last = net_err(e);
                     continue;
                 }
             };
@@ -348,9 +433,7 @@ impl<T: TokenProvider> DriveClient<T> {
                 Ok(self.http.get(u.clone()).bearer_auth(tok))
             })
             .await?;
-        resp.json::<D>()
-            .await
-            .map_err(|e| RemoteError::Network(e.without_url().to_string()))
+        resp.json::<D>().await.map_err(net_err)
     }
 
     async fn send_json(
@@ -595,23 +678,237 @@ impl<T: TokenProvider> DriveClient<T> {
                 "refusing untrusted upload URL returned by the server".into(),
             ));
         }
-        let session_ref = &session;
-        let resp = self
-            .execute(true, |tok| async move {
-                let f = tokio::fs::File::open(local).await.map_err(io_err)?;
-                Ok(self
-                    .http
-                    .put(session_ref.clone())
-                    .bearer_auth(tok)
-                    .header(CONTENT_LENGTH, size_ref.as_str())
-                    .body(f))
-            })
-            .await?;
-        let f: FileJson = resp
-            .json()
+        self.send_upload(&session, local, size).await
+    }
+
+    /// Sends the file to an upload session in chunks. After a dropped connection or a
+    /// server error it asks Drive how much arrived and continues from there, instead
+    /// of starting the whole file again (NET-019).
+    async fn send_upload(
+        &self,
+        session: &url::Url,
+        local: &Path,
+        size: u64,
+    ) -> Result<RemoteFile, RemoteError> {
+        let chunk = (self.opts.upload_chunk / CHUNK_UNIT).max(1) * CHUNK_UNIT;
+        let max = self.opts.max_attempts.max(1);
+        let mut offset: u64 = 0;
+        let mut failures: u32 = 0;
+        let mut auth_retried = false;
+        loop {
+            // Everything is sent but Drive has not confirmed the file yet: ask.
+            let ask = size > 0 && offset >= size;
+            let sent = if ask {
+                self.query_upload(session, size).await
+            } else {
+                let end = (offset + chunk).min(size);
+                self.put_chunk(session, local, offset, end, size).await
+            };
+            let result = match sent {
+                // A dropped connection or server error: ask Drive what it stored.
+                Err(e) if is_retryable(&e) => {
+                    failures += 1;
+                    if failures >= max {
+                        return Err(e);
+                    }
+                    self.backoff(failures).await;
+                    match self.query_upload(session, size).await {
+                        Err(q) if is_retryable(&q) => continue,
+                        other => other,
+                    }
+                }
+                Ok(UploadState::Partial(n)) if n <= offset => {
+                    // Drive took nothing new: count it so this cannot loop forever.
+                    failures += 1;
+                    if failures >= max {
+                        return Err(RemoteError::Network(
+                            "Drive did not accept the upload data".into(),
+                        ));
+                    }
+                    self.backoff(failures).await;
+                    Ok(UploadState::Partial(n))
+                }
+                other => other,
+            };
+            match result {
+                Ok(UploadState::Done(f)) => return Ok((*f).into()),
+                Ok(UploadState::Partial(n)) => {
+                    if n > size {
+                        return Err(RemoteError::Other(
+                            "Drive reported more bytes than the file has".into(),
+                        ));
+                    }
+                    if n > offset {
+                        failures = 0;
+                    }
+                    offset = n;
+                }
+                Err(RemoteError::Auth(_)) if !auth_retried => {
+                    auth_retried = true;
+                    self.tokens.invalidate();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn backoff(&self, failures: u32) {
+        let exp = self
+            .opts
+            .base_delay
+            .saturating_mul(1u32 << (failures.saturating_sub(1)).min(6));
+        let jitter = Duration::from_millis(u64::from(rand::random::<u8>()) % 250);
+        tokio::time::sleep(exp.min(Duration::from_secs(64)) + jitter).await;
+    }
+
+    /// Sends bytes `offset..end` of `size`.
+    async fn put_chunk(
+        &self,
+        session: &url::Url,
+        local: &Path,
+        offset: u64,
+        end: u64,
+        size: u64,
+    ) -> Result<UploadState, RemoteError> {
+        let tok = self
+            .tokens
+            .token()
             .await
-            .map_err(|e| RemoteError::Network(e.without_url().to_string()))?;
-        Ok(f.into())
+            .map_err(|e| RemoteError::Auth(e.to_string()))?;
+        let len = end - offset;
+        let mut rb = self
+            .xfer
+            .put(session.clone())
+            .bearer_auth(tok)
+            .header(CONTENT_LENGTH, len.to_string());
+        if size == 0 {
+            rb = rb.body(Vec::new());
+        } else {
+            let mut f = tokio::fs::File::open(local).await.map_err(io_err)?;
+            f.seek(std::io::SeekFrom::Start(offset)).await.map_err(io_err)?;
+            rb = rb
+                .header(CONTENT_RANGE, format!("bytes {offset}-{}/{size}", end - 1))
+                .body(file_body(f, len));
+        }
+        let resp = rb.send().await.map_err(net_err)?;
+        upload_reply(resp).await
+    }
+
+    /// Asks an upload session how many bytes it has.
+    async fn query_upload(&self, session: &url::Url, size: u64) -> Result<UploadState, RemoteError> {
+        let tok = self
+            .tokens
+            .token()
+            .await
+            .map_err(|e| RemoteError::Auth(e.to_string()))?;
+        let resp = self
+            .xfer
+            .put(session.clone())
+            .bearer_auth(tok)
+            .header(CONTENT_LENGTH, "0")
+            .header(CONTENT_RANGE, format!("bytes */{size}"))
+            .timeout(self.opts.request_timeout)
+            .send()
+            .await
+            .map_err(net_err)?;
+        upload_reply(resp).await
+    }
+}
+
+fn is_retryable(e: &RemoteError) -> bool {
+    matches!(e, RemoteError::Network(_) | RemoteError::RateLimited(_))
+}
+
+/// Reads a reply from an upload session.
+async fn upload_reply(resp: Response) -> Result<UploadState, RemoteError> {
+    let status = resp.status();
+    if status.as_u16() == 308 {
+        return Ok(UploadState::Partial(next_offset(&resp)));
+    }
+    if status.is_success() {
+        let f: FileJson = resp.json().await.map_err(net_err)?;
+        return Ok(UploadState::Done(Box::new(f)));
+    }
+    let body: ApiErrorBody = resp.json().await.unwrap_or_default();
+    let reason = body
+        .error
+        .errors
+        .first()
+        .map(|e| e.reason.clone())
+        .unwrap_or_default();
+    let message = if body.error.message.is_empty() {
+        status.canonical_reason().unwrap_or("error").to_string()
+    } else {
+        body.error.message
+    };
+    Err(match status {
+        StatusCode::UNAUTHORIZED => RemoteError::Auth(message),
+        StatusCode::TOO_MANY_REQUESTS => RemoteError::RateLimited(message),
+        StatusCode::FORBIDDEN if is_rate_reason(&reason) => RemoteError::RateLimited(message),
+        StatusCode::FORBIDDEN => RemoteError::Forbidden(message),
+        // The session expired (about a week) or was lost: the next run starts a new one.
+        StatusCode::NOT_FOUND | StatusCode::GONE => {
+            RemoteError::Other(format!("upload session expired ({message}); will start again"))
+        }
+        s if s.is_server_error() => {
+            RemoteError::Network(format!("Drive server error {}: {message}", s.as_u16()))
+        }
+        s => RemoteError::Other(format!("Drive upload {}: {message}", s.as_u16())),
+    })
+}
+
+impl<T: TokenProvider> DriveClient<T> {
+    /// Downloads into `dest`. If the connection drops part-way, continues from the
+    /// bytes already written with a `Range` request (NET-020).
+    async fn download_resuming(&self, u: &url::Url, dest: &Path) -> Result<(), RemoteError> {
+        let mut file = tokio::fs::File::create(dest).await.map_err(io_err)?;
+        let mut written: u64 = 0;
+        let mut failures: u32 = 0;
+        loop {
+            let from = written;
+            let resp = self
+                .execute(true, |tok| async move {
+                    let mut rb = self.xfer.get(u.clone()).bearer_auth(tok);
+                    if from > 0 {
+                        rb = rb.header(RANGE, format!("bytes={from}-"));
+                    }
+                    Ok(rb)
+                })
+                .await?;
+            if written > 0 && resp.status() != StatusCode::PARTIAL_CONTENT {
+                // The server sent the whole file again: start over.
+                file.set_len(0).await.map_err(io_err)?;
+                file.seek(std::io::SeekFrom::Start(0)).await.map_err(io_err)?;
+                written = 0;
+            }
+            let mut stream = resp.bytes_stream();
+            let mut broke = None;
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(c) => {
+                        file.write_all(&c).await.map_err(io_err)?;
+                        written += c.len() as u64;
+                    }
+                    Err(e) => {
+                        broke = Some(net_err(e));
+                        break;
+                    }
+                }
+            }
+            match broke {
+                None => break,
+                Some(e) => {
+                    failures += 1;
+                    if failures >= self.opts.max_attempts.max(1) {
+                        return Err(e);
+                    }
+                    self.backoff(failures).await;
+                }
+            }
+        }
+        file.flush().await.map_err(io_err)?;
+        file.sync_all().await.map_err(io_err)?;
+        Ok(())
     }
 }
 
@@ -643,21 +940,7 @@ impl<T: TokenProvider + 'static> Remote for DriveClient<T> {
         u.query_pairs_mut()
             .append_pair("alt", "media")
             .append_pair("supportsAllDrives", "true");
-        let uref = &u;
-        let resp = self
-            .execute(true, |tok| async move {
-                Ok(self.http.get(uref.clone()).bearer_auth(tok))
-            })
-            .await?;
-        let mut file = tokio::fs::File::create(dest).await.map_err(io_err)?;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| RemoteError::Network(e.without_url().to_string()))?;
-            file.write_all(&chunk).await.map_err(io_err)?;
-        }
-        file.flush().await.map_err(io_err)?;
-        file.sync_all().await.map_err(io_err)?;
-        Ok(())
+        self.download_resuming(&u, dest).await
     }
 
     async fn create_folder(
@@ -672,10 +955,7 @@ impl<T: TokenProvider + 'static> Remote for DriveClient<T> {
             .append_pair("fields", FILE_FIELDS);
         let body = json!({"name": name, "mimeType": FOLDER_MIME, "parents": [parent], "properties": props});
         let resp = self.send_json(Method::POST, u, body).await?;
-        let f: FileJson = resp
-            .json()
-            .await
-            .map_err(|e| RemoteError::Network(e.without_url().to_string()))?;
+        let f: FileJson = resp.json().await.map_err(net_err)?;
         Ok(f.into())
     }
 

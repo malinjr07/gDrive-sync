@@ -166,6 +166,8 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | NET-013 | Folder picker queries: `'<id>' in parents` for My Drive, `sharedWithMe = true` for shared folders, folders only, not trashed | http | client.rs |
 | NET-017 | Folder picker lists Shared drives (with edit rights) and Computers (own folders outside My Drive); listings use `corpora=allDrives` so shared-drive folders sync | http | client.rs |
 | NET-018 | Starred, Suggested (recently viewed) and name search queries; search text is escaped | http | client.rs |
+| NET-019 | Uploads go in 16 MiB chunks (256 KiB multiples); after a dropped connection or 5xx the client asks Drive how many bytes it holds and resumes from there, never re-sending stored chunks; network errors keep their cause (e.g. "connection reset", "timed out") and never the URL | integration | client.rs (wiremock) |
+| NET-020 | Transfers use their own HTTP/1.1 connections (one per transfer), so one dropped connection cannot fail all parallel transfers; a download cut part-way continues with a `Range` request from the bytes already written | integration / manual | client.rs; checklist (pull the network cable mid-transfer) |
 | NET-014 | Request timeouts are set; a stalled server makes the call fail instead of hanging forever | http | client.rs |
 | NET-015 | Offline start: no network → pairs show "waiting", nothing is deleted, sync resumes when online | manual | checklist |
 | NET-016 | Laptop sleep and resume during a sync | manual | checklist |

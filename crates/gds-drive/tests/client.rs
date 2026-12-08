@@ -34,6 +34,7 @@ fn opts() -> ClientOptions {
         max_attempts: 4,
         base_delay: Duration::from_millis(5),
         request_timeout: Duration::from_secs(2),
+        upload_chunk: 256 * 1024,
     }
 }
 
@@ -381,6 +382,7 @@ async fn net_014_stalled_server_times_out() {
         max_attempts: 1,
         base_delay: Duration::from_millis(1),
         request_timeout: Duration::from_millis(300),
+        upload_chunk: 256 * 1024,
     };
     let client = DriveClient::for_tests(tokens, &server.uri(), o);
     Mock::given(path("/drive/v3/files/slow"))
@@ -518,4 +520,119 @@ async fn net_018_starred_recent_and_search_queries() {
         "SEC-005: search text is escaped: {}",
         qp(2)["q"]
     );
+}
+
+/// NET-019: a large upload goes in 256 KiB-multiple chunks; after a failed chunk the
+/// client asks Drive how much it has and resumes there instead of restarting.
+#[tokio::test]
+async fn net_019_chunked_upload_resumes_after_a_failed_chunk() {
+    let (server, client, _) = setup().await;
+    let session = format!("{}/upload/session/big", server.uri());
+    let size: u64 = 600 * 1024;
+    Mock::given(method("POST"))
+        .and(path("/upload/drive/v3/files"))
+        .and(header("x-upload-content-length", size.to_string().as_str()))
+        .respond_with(ResponseTemplate::new(200).insert_header("Location", session.as_str()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let range = |a: u64, b: u64| format!("bytes {a}-{b}/{size}");
+    // Chunk 1 is stored.
+    Mock::given(method("PUT"))
+        .and(path("/upload/session/big"))
+        .and(header("content-range", range(0, 262_143).as_str()))
+        .respond_with(ResponseTemplate::new(308).insert_header("Range", "bytes=0-262143"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Chunk 2 fails once with a server error, then is stored.
+    Mock::given(method("PUT"))
+        .and(path("/upload/session/big"))
+        .and(header("content-range", range(262_144, 524_287).as_str()))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/upload/session/big"))
+        .and(header("content-range", range(262_144, 524_287).as_str()))
+        .respond_with(ResponseTemplate::new(308).insert_header("Range", "bytes=0-524287"))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    // The status check after the failure says only chunk 1 arrived.
+    Mock::given(method("PUT"))
+        .and(path("/upload/session/big"))
+        .and(header("content-range", format!("bytes */{size}").as_str()))
+        .respond_with(ResponseTemplate::new(308).insert_header("Range", "bytes=0-262143"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // The last chunk completes the file.
+    Mock::given(method("PUT"))
+        .and(path("/upload/session/big"))
+        .and(header("content-range", range(524_288, size - 1).as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(file_json("big", "big.bin")))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("big.bin");
+    let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&p, &data).unwrap();
+    let f = client
+        .upload("root", "big.bin", &p, 1_796_464_800_000, &Props::new())
+        .await
+        .unwrap();
+    assert_eq!(f.id, "big");
+
+    // Bytes were never sent twice from the start, and each chunk carried its own slice.
+    let puts: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "PUT")
+        .collect();
+    let first = puts
+        .iter()
+        .filter(|r| {
+            r.headers
+                .get("content-range")
+                .is_some_and(|v| v == range(0, 262_143).as_str())
+        })
+        .count();
+    assert_eq!(first, 1, "chunk 1 must not be re-sent");
+    let last = puts
+        .iter()
+        .find(|r| {
+            r.headers
+                .get("content-range")
+                .is_some_and(|v| v == range(524_288, size - 1).as_str())
+        })
+        .unwrap();
+    assert_eq!(last.body, data[524_288..].to_vec());
+}
+
+/// NET-019: network errors keep their cause ("error sending request: …") so the
+/// Activity tab says why a transfer failed.
+#[tokio::test]
+async fn net_019_network_errors_include_the_cause() {
+    let tokens = Arc::new(FakeTokens::default());
+    let o = ClientOptions {
+        max_attempts: 1,
+        base_delay: Duration::from_millis(1),
+        request_timeout: Duration::from_millis(500),
+        upload_chunk: 256 * 1024,
+    };
+    // Nothing listens on port 9 (discard) on test machines.
+    let client = DriveClient::for_tests(tokens, "http://127.0.0.1:9", o);
+    let err = client.get_file("x").await.unwrap_err();
+    let RemoteError::Network(msg) = err else {
+        panic!("expected a network error, got {err:?}");
+    };
+    assert!(msg.contains(": "), "cause missing from {msg:?}");
+    assert!(!msg.contains("127.0.0.1:9/"), "no URLs in messages: {msg:?}");
 }
