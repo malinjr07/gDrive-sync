@@ -84,6 +84,18 @@ pub fn is_ignored(name: &str) -> bool {
         || name.starts_with(".~lock.")
         || name.starts_with(".Trash-")
         || (name.starts_with('.') && lower.ends_with(".swp"))
+        || is_mac_metadata(name)
+}
+
+/// macOS bookkeeping files that mean nothing on other systems: AppleDouble
+/// `._name` resource forks, the `Icon\r` custom-folder-icon file and volume folders.
+fn is_mac_metadata(name: &str) -> bool {
+    (name.starts_with("._") && name.len() > 2)
+        || name == "Icon\r"
+        || matches!(
+            name,
+            ".Spotlight-V100" | ".fseventsd" | ".TemporaryItems" | ".Trashes" | ".DocumentRevisions-V100"
+        )
 }
 
 const WINDOWS_RESERVED: [&str; 22] = [
@@ -99,6 +111,11 @@ pub fn valid_name(name: &str, os: Os) -> bool {
         return false;
     }
     if name.contains('/') || name.contains('\0') {
+        return false;
+    }
+    // Control characters (e.g. the `\r` in macOS `Icon\r`) are refused by NTFS,
+    // exFAT and FAT, which Linux also uses on external disks, so skip them everywhere.
+    if name.chars().any(|c| (c as u32) < 32 || c as u32 == 127) {
         return false;
     }
     if os == Os::Windows {

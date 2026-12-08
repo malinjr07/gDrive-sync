@@ -193,6 +193,35 @@ impl FakeRemote {
         id
     }
 
+    /// Like [`Self::put_duplicate`], but as if GD Sync on `device_id` had uploaded it
+    /// (owned by the signed-in user, device property set).
+    pub fn put_duplicate_from_device(
+        &self,
+        parent: &str,
+        name: &str,
+        content: &[u8],
+        device_id: &str,
+    ) -> String {
+        let id = self.put_duplicate(parent, name, content);
+        let mut g = self.inner.lock().unwrap();
+        if let Some(f) = g.files.get_mut(&id) {
+            f.owned_by_me = true;
+            f.properties
+                .insert(crate::remote::PROP_DEVICE_ID.to_string(), device_id.to_string());
+        }
+        id
+    }
+
+    /// Whether the item with `id` is in the Drive trash.
+    pub fn is_trashed(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .files
+            .get(id)
+            .is_some_and(|f| f.trashed)
+    }
+
     /// Adds a Google Doc/Sheet/Slide (no binary content).
     pub fn put_native(&self, parent: &str, name: &str, mime: &str, link: &str) -> String {
         let mut g = self.inner.lock().unwrap();

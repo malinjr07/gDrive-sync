@@ -124,3 +124,32 @@ fn name_006_safe_component_cannot_escape() {
     assert_eq!(safe_component("..."), "unknown-device");
     assert_eq!(safe_component("ubuntu-pc"), "ubuntu-pc");
 }
+
+#[test]
+fn name_011_control_characters_rejected_everywhere() {
+    // macOS writes a custom-folder-icon file literally named "Icon\r"; NTFS and exFAT
+    // disks (used from Linux too) refuse such names with EINVAL.
+    for os in [Os::Windows, Os::Linux, Os::MacOs] {
+        for bad in ["Icon\r", "._Icon\r", "tab\there", "bell\u{7}", "del\u{7f}"] {
+            assert!(!valid_name(bad, os), "{bad:?} on {os:?}");
+        }
+    }
+}
+
+#[test]
+fn name_012_mac_metadata_is_ignored() {
+    for junk in [
+        "._Icon",
+        "._photo.jpg",
+        "Icon\r",
+        ".Spotlight-V100",
+        ".fseventsd",
+        ".Trashes",
+        ".TemporaryItems",
+    ] {
+        assert!(is_ignored(junk), "{junk:?}");
+    }
+    for keep in ["Icon", "Icons", "._", ".gitignore", "_Icon"] {
+        assert!(!is_ignored(keep), "{keep:?}");
+    }
+}

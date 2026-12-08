@@ -167,3 +167,38 @@ async fn ui_013_activity_pages_newest_first() {
     assert_eq!(p3.events.last().unwrap().path, "e0");
     assert!(runner.activity_page(200, 50).events.is_empty());
 }
+
+#[tokio::test]
+async fn ui_015_repeated_skip_notices_are_shown_once_even_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mk = || WithChanges {
+        inner: FakeRemote::new(),
+        pending: Arc::new(AtomicUsize::new(0)),
+    };
+    let warn = |path: &str| Event {
+        time_ms: 1,
+        pair: "Work".into(),
+        action: Action::Warn,
+        path: path.into(),
+        device: None,
+        detail: Some("another item in this Drive folder has the same name; only the newest is synced".into()),
+    };
+    let runner = Runner::new(data.clone(), mk());
+    for _ in 0..3 {
+        runner.note(warn("a.png"));
+        runner.note(warn("b.png"));
+    }
+    assert_eq!(runner.activity_page(0, 50).total, 2);
+    drop(runner);
+    let runner = Runner::new(data, mk());
+    runner.note(warn("a.png"));
+    runner.note(warn("c.png"));
+    assert_eq!(runner.activity_page(0, 50).total, 3);
+    // Errors are never folded.
+    let mut err = warn("a.png");
+    err.action = Action::Error;
+    runner.note(err.clone());
+    runner.note(err);
+    assert_eq!(runner.activity_page(0, 50).total, 5);
+}

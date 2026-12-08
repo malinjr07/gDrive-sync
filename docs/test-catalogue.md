@@ -62,6 +62,8 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | SYNC-032 | A folder that already matches Drive (e.g. the same external disk mirrored from a second PC) transfers nothing; each file is checked byte for byte and remembered | integration | engine.rs |
 | SYNC-033 | Byte-identical files with different modification dates are not transferred (content decides; FAT/exFAT and other OSes shift times) | integration | engine.rs |
 | SYNC-034 | After re-attaching a disk elsewhere, only files that really differ move: newer Drive copy downloads, newer disk copy uploads | integration | engine.rs |
+| SYNC-035 | Byte-identical copies with one name in a Drive folder (two devices uploading the same new file at once) sync once with no warning; extra copies GD Sync itself uploaded go to the Drive trash (max 500 a run); other people's copies are never touched | integration | engine.rs |
+| SYNC-036 | Drive names a computer or disk cannot store (control characters such as macOS `Icon\r`) and macOS metadata (`._*`, `.Spotlight-V100`, …) are skipped, not errors; a write the disk refuses (EINVAL / ERROR_INVALID_NAME) is reported as skipped | integration | engine.rs, names.rs (NAME-011, NAME-012) |
 | SYNC-031 | Download integrity: a download whose MD5 does not match is discarded and the old local file is kept | integration | engine.rs |
 
 ## 1b. Parallel transfers
@@ -142,6 +144,8 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | NAME-008 | Symlinks inside a mirrored folder are not followed (Linux) | integration | engine.rs (`#[cfg(unix)]`) |
 | NAME-009 | Windows paths longer than 260 characters work | manual | checklist |
 | NAME-010 | Unicode normalization: a name typed as NFD on one system and NFC on another is reported, not duplicated silently | manual | checklist |
+| NAME-011 | Names with control characters (e.g. macOS `Icon\r`) are invalid on every OS, since NTFS / exFAT / FAT disks refuse them | unit | names.rs |
+| NAME-012 | macOS metadata (`._*` AppleDouble files, `Icon\r`, `.Spotlight-V100`, `.fseventsd`, `.Trashes`, `.TemporaryItems`) is ignored on both sides | unit | names.rs |
 
 ## 6. Google Drive client (ISO 25010: reliability; OWASP A10)
 
@@ -233,6 +237,7 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | UI-012 | Add-folder dialog works like Drive's Move dialog: current-location breadcrumb, Suggested / Starred / All locations tabs, My Drive / Shared drives / Computers / Shared with me, search, open on double-click, select the folder being viewed | ui | ui.test.js |
 | UI-013 | Activity tab pages through events newest first with 50 / 100 / 300 per page, Previous / Next and a page count; the choice is kept | ui + integration | ui.test.js, `src-tauri` runner tests |
 | UI-014 | Each syncing folder shows a live status line (stage, counts, data left, transfers running) and a progress bar | ui | ui.test.js |
+| UI-015 | A "Skipped" notice for the same file and reason appears once in Activity, not on every re-check (also after a restart) | integration | `src-tauri` runner tests |
 | UI-005 | Settings form sends all values; server-side errors are shown next to the form | ui | ui.test.js |
 | UI-006 | Activity table shows time, folder, action, file and device | ui | ui.test.js |
 | UI-007 | Devices tab marks this computer | ui | ui.test.js |

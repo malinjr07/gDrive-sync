@@ -319,6 +319,53 @@ async fn sync_021_duplicate_drive_names_keep_newest_and_report() {
 }
 
 #[tokio::test]
+async fn sync_035_identical_duplicates_are_synced_once_without_warnings() {
+    let r = FakeRemote::new();
+    // Two devices uploaded the same new file at the same moment.
+    let first = r.put_duplicate_from_device(ROOT, "same.png", b"pixels", "dev-a");
+    let extra = r.put_duplicate_from_device(ROOT, "same.png", b"pixels", "dev-b");
+    // Someone else's identical copies are left alone.
+    let theirs1 = r.put_duplicate(ROOT, "shared.png", b"pix");
+    let theirs2 = r.put_duplicate(ROOT, "shared.png", b"pix");
+    let e = Env::new(&r, "pc");
+    let res = e.sync().await;
+    assert_eq!(res.errors, 0);
+    assert_eq!(e.read("same.png").as_deref(), Some("pixels"));
+    assert_eq!(e.read("shared.png").as_deref(), Some("pix"));
+    assert!(
+        !e.events().iter().any(|ev| ev.action == Action::Warn),
+        "identical copies are not a problem"
+    );
+    // Exactly one of GD Sync's own copies went to the Drive trash; the other stays.
+    assert_ne!(r.is_trashed(&first), r.is_trashed(&extra));
+    assert!(e
+        .events()
+        .iter()
+        .any(|ev| ev.action == Action::Trash && ev.path == "same.png"));
+    assert!(!r.is_trashed(&theirs1) && !r.is_trashed(&theirs2));
+
+    // Later runs are quiet and keep the same copy.
+    let res = e.sync().await;
+    assert_eq!(res.errors + res.skipped, 0);
+    assert_eq!(e.read("same.png").as_deref(), Some("pixels"));
+}
+
+#[tokio::test]
+async fn sync_036_drive_names_this_computer_cannot_store_are_skipped_quietly() {
+    let r = FakeRemote::new();
+    let folder = r.add_folder(ROOT, "POV");
+    r.web_put(&folder, "Icon\r", b"icon", "Mac");
+    r.web_put(&folder, "._Icon", b"fork", "Mac");
+    r.web_put(&folder, "real.txt", b"ok", "Mac");
+    let e = Env::new(&r, "pc");
+    let res = e.sync().await;
+    assert_eq!(res.errors, 0);
+    assert_eq!(e.read("POV/real.txt").as_deref(), Some("ok"));
+    assert!(!e.exists("POV/._Icon"));
+    assert!(!e.events().iter().any(|ev| ev.action == Action::Error));
+}
+
+#[tokio::test]
 async fn sync_022_file_vs_folder_mismatch_is_skipped_not_deleted() {
     let r = FakeRemote::new();
     r.add_folder(ROOT, "thing");

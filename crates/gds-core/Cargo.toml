@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+repository.workspace = true
 
 [features]
 # Exposes `gds_core::testing` (an in-memory fake Drive) to other crates' tests.

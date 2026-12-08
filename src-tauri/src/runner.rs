@@ -1,7 +1,7 @@
 //! The background loop: checks every enabled pair on a timer or on demand,
 //! keeps per-pair status and the activity log.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::io::Write;
@@ -71,7 +71,23 @@ const FULL_SYNC_EVERY: Duration = Duration::from_secs(600);
 /// In-memory activity ring plus an append-only JSON-lines file.
 pub struct EventLog {
     events: Mutex<VecDeque<Event>>,
+    /// "Skipped" notices already shown, so a full re-check does not repeat them (UI-015).
+    seen_warns: Mutex<HashSet<String>>,
     path: PathBuf,
+}
+
+/// Most remembered "Skipped" notices (keeps memory bounded on huge trees).
+const MAX_SEEN_WARNS: usize = 200_000;
+
+fn warn_key(e: &Event) -> Option<String> {
+    (e.action == Action::Warn).then(|| {
+        format!(
+            "{}\u{1}{}\u{1}{}",
+            e.pair,
+            e.path,
+            e.detail.as_deref().unwrap_or("")
+        )
+    })
 }
 
 impl EventLog {
@@ -91,14 +107,27 @@ impl EventLog {
                 }
             }
         }
+        let seen_warns = events.iter().filter_map(warn_key).collect();
         Self {
             events: Mutex::new(events),
+            seen_warns: Mutex::new(seen_warns),
             path,
         }
     }
 
     /// Records one event.
     pub fn push(&self, e: Event) {
+        if let Some(k) = warn_key(&e) {
+            let fresh = self.seen_warns.lock().is_ok_and(|mut g| {
+                if g.len() >= MAX_SEEN_WARNS {
+                    g.clear();
+                }
+                g.insert(k)
+            });
+            if !fresh {
+                return;
+            }
+        }
         if let Ok(line) = serde_json::to_string(&e) {
             if fs::metadata(&self.path).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
                 let mut old = self.path.clone().into_os_string();

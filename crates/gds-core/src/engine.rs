@@ -222,6 +222,25 @@ fn report(sink: Option<&ProgressSink>, p: Progress) {
     }
 }
 
+/// Most extra identical copies moved to the Drive trash in one run.
+const MAX_DUP_TRASH: usize = 500;
+
+/// Two Drive files with the same bytes (both have a checksum and it matches).
+fn same_content(a: &RemoteFile, b: &RemoteFile) -> bool {
+    !a.is_folder() && !b.is_folder() && a.size == b.size && a.md5.is_some() && a.md5 == b.md5
+}
+
+/// Uploaded by GD Sync (on any device), so safe for GD Sync to tidy up.
+fn made_by_gd_sync(f: &RemoteFile) -> bool {
+    f.owned_by_me && f.properties.contains_key(PROP_DEVICE_ID)
+}
+
+/// A local write failed because the disk's file system rejects the name
+/// (EINVAL on Linux with NTFS/exFAT disks, ERROR_INVALID_NAME on Windows).
+fn name_rejected_by_disk(msg: &str) -> bool {
+    msg.contains("os error 22") || msg.contains("os error 123")
+}
+
 /// Drive folders listed at once while reading the tree.
 const LIST_PARALLEL: usize = 10;
 /// Drive folders created at once (one depth level at a time).
@@ -715,6 +734,7 @@ impl<R: Remote> Run<'_, R> {
         let os = s.os;
         let sink = s.progress.clone();
         let mut level = vec![(self.pair.remote_id.clone(), String::new())];
+        let mut dup_trash: Vec<RemoteEntry> = Vec::new();
         let mut listed: u64 = 0;
         let mut known: u64 = 1;
         report(sink.as_ref(), Progress::of(Stage::Listing, 0, known));
@@ -737,7 +757,7 @@ impl<R: Remote> Run<'_, R> {
                 let kids = kids?;
                 let mut chosen: BTreeMap<String, RemoteEntry> = BTreeMap::new();
                 for f in kids {
-                    if f.trashed || f.is_shortcut() {
+                    if f.trashed || f.is_shortcut() || is_ignored(&f.name) {
                         continue;
                     }
                     let child = join_rel(&rel, &f.name);
@@ -760,6 +780,21 @@ impl<R: Remote> Run<'_, R> {
                     }
                     let k = key_of(&child, os);
                     if let Some(prev) = chosen.get(&k) {
+                        if same_content(&prev.file, &entry.file) {
+                            // Byte-identical copies (usually two devices uploading the same
+                            // new file at once): sync one, quietly, and tidy up (SYNC-035).
+                            let known = self.st.entries.get(&k).map(|e| e.id.as_str());
+                            let (keep, extra) = if known == Some(entry.file.id.as_str()) {
+                                (entry, prev.clone())
+                            } else {
+                                (prev.clone(), entry)
+                            };
+                            if made_by_gd_sync(&extra.file) && dup_trash.len() < MAX_DUP_TRASH {
+                                dup_trash.push(extra);
+                            }
+                            chosen.insert(k, keep);
+                            continue;
+                        }
                         // Drive allows two items with one name; keep the newest.
                         let newer = entry.file.modified_ms > prev.file.modified_ms
                             && entry.file.is_folder() == prev.file.is_folder();
@@ -793,7 +828,35 @@ impl<R: Remote> Run<'_, R> {
             known += queue.len() as u64;
             level = queue;
         }
+        self.trash_duplicates(dup_trash).await;
         Ok(())
+    }
+
+    /// Moves extra byte-identical copies that GD Sync itself uploaded to the Drive
+    /// trash (restorable for 30 days). Other people's files are never touched.
+    async fn trash_duplicates(&mut self, extras: Vec<RemoteEntry>) {
+        if extras.is_empty() {
+            return;
+        }
+        let s = self.s;
+        let futs: Vec<BoxFut<'_, Result<(), RemoteError>>> = extras
+            .iter()
+            .map(|e| {
+                let (id, parent) = (e.file.id.clone(), e.parent.clone());
+                Box::pin(async move { s.remote.trash(&id, Some(&parent)).await }) as BoxFut<'_, _>
+            })
+            .collect();
+        let results = run_limited(futs, MKDIR_PARALLEL, |_| {}).await;
+        for (e, r) in extras.into_iter().zip(results) {
+            if r.is_ok() {
+                self.emit(
+                    Action::Trash,
+                    &e.rel,
+                    None,
+                    Some("extra identical copy on Drive; one copy is kept".into()),
+                );
+            }
+        }
     }
 
     /// Creates every folder in `rels` (and any missing ancestor) on Drive, one depth
@@ -1339,6 +1402,9 @@ impl<R: Remote> Run<'_, R> {
     fn apply(&mut self, out: Outcome) {
         match out {
             Outcome::Skipped => {}
+            Outcome::Failed { rel, msg } if name_rejected_by_disk(&msg) => {
+                self.warn(&rel, "this disk does not allow this file name; skipped");
+            }
             Outcome::Failed { rel, msg } => self.fail(&rel, msg),
             Outcome::Recovered(inner) => {
                 self.res.recovered += 1;
