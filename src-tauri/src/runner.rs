@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gds_core::clock::{self, SystemClock};
-use gds_core::config::Config;
-use gds_core::engine::{Action, Event, Progress, ProgressSink, Stage, SyncResult, Syncer, TransferLimits};
+use gds_core::config::{Config, Missing, MissingSide, PairConfig};
+use gds_core::engine::{
+    Action, Event, Progress, ProgressSink, Stage, SyncError, SyncResult, Syncer, TransferLimits,
+};
 use gds_core::names::Os;
 use gds_core::recovery::clean_recovery;
 use gds_core::remote::{Remote, RemoteError};
@@ -182,6 +184,16 @@ pub struct Runner<R> {
     force: AtomicBool,
     signed_in: Predicate,
     on_change: Callback,
+}
+
+/// Which side a run's error says is gone, if any.
+fn missing_side(e: &SyncError) -> Option<MissingSide> {
+    match e {
+        SyncError::LocalMissing(_) => Some(MissingSide::Local),
+        SyncError::RemoteMissing => Some(MissingSide::Drive),
+        SyncError::NoEditAccess => Some(MissingSide::DriveAccess),
+        _ => None,
+    }
 }
 
 /// The machine's name, for the default device name.
@@ -395,6 +407,24 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                 self.set_status(&p.id, |s| s.state = "paused".into());
                 continue;
             }
+            if let Some(m) = &p.missing {
+                if self.still_missing(p, m.side).await {
+                    self.set_status(&p.id, |s| {
+                        s.state = "missing".into();
+                        s.last_error = Some(m.message.clone());
+                        s.progress = None;
+                    });
+                    continue;
+                }
+                // The folder is back where it was (disk plugged in again, restored
+                // from the Drive trash, access given back): carry on.
+                self.set_missing(&p.id, None).await;
+                self.note_pair(p, Action::Resumed, "The folder is back; mirroring resumed.");
+                self.set_status(&p.id, |s| {
+                    s.state = "waiting".into();
+                    s.last_error = None;
+                });
+            }
             let st = self.status().get(&p.id).cloned().unwrap_or_default();
             let stale = self
                 .last_full
@@ -434,6 +464,24 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                         }
                     });
                 }
+                Err(e) if missing_side(&e).is_some() => {
+                    let side = missing_side(&e).unwrap_or(MissingSide::Local);
+                    let msg = e.to_string();
+                    self.set_missing(
+                        &p.id,
+                        Some(Missing {
+                            side,
+                            since_ms: clock::to_ms(std::time::SystemTime::now()),
+                            message: msg.clone(),
+                        }),
+                    )
+                    .await;
+                    self.note_pair(p, Action::Missing, &msg);
+                    self.set_status(&p.id, |s| {
+                        s.state = "missing".into();
+                        s.last_error = Some(msg);
+                    });
+                }
                 Err(e) => {
                     let msg = e.to_string();
                     if st.last_error.as_deref() != Some(msg.as_str()) {
@@ -453,6 +501,45 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                 }
             }
         }
+    }
+
+    /// Whether a paused pair's folder is still gone (PAIR-009). Network trouble
+    /// counts as "still gone", so a pair never resumes on a guess.
+    async fn still_missing(&self, p: &PairConfig, side: MissingSide) -> bool {
+        match side {
+            MissingSide::Local => !p.local_path.is_dir(),
+            MissingSide::Drive | MissingSide::DriveAccess => !matches!(
+                self.remote.get_file(&p.remote_id).await,
+                Ok(f) if f.is_folder() && !f.trashed && f.can_add_children
+            ),
+        }
+    }
+
+    /// Records (or clears) a missing folder in the saved config, so the pause
+    /// survives a restart.
+    async fn set_missing(&self, id: &str, m: Option<Missing>) {
+        let mut cfg = self.cfg.lock().await;
+        let mut draft = cfg.clone();
+        if let Some(p) = draft.pairs.iter_mut().find(|p| p.id == id) {
+            if p.missing == m {
+                return;
+            }
+            p.missing = m;
+        }
+        if draft.save(&self.data_dir).is_ok() {
+            *cfg = draft;
+        }
+    }
+
+    fn note_pair(&self, p: &PairConfig, action: Action, msg: &str) {
+        self.log.push(Event {
+            time_ms: clock::to_ms(std::time::SystemTime::now()),
+            pair: p.remote_name.clone(),
+            action,
+            path: String::new(),
+            device: None,
+            detail: Some(msg.to_string()),
+        });
     }
 
     fn clean_recovery_hourly(&self, cfg: &Config) {

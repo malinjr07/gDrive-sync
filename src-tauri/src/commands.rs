@@ -325,6 +325,46 @@ pub async fn remove_pair(state: State<'_, AppState>, id: String) -> CmdResult<()
     Ok(())
 }
 
+/// "Locate folder" for a pair whose folder on this computer went missing.
+#[tauri::command]
+pub async fn relocate_local(state: State<'_, AppState>, id: String, local_path: String) -> CmdResult<()> {
+    let mut cfg = state.cfg.lock().await;
+    let mut draft = cfg.clone();
+    service::relocate_local(
+        &mut draft,
+        &state.data_dir,
+        &id,
+        &PathBuf::from(local_path.trim()),
+        Os::current(),
+    )?;
+    save(&state, &draft).await?;
+    *cfg = draft;
+    drop(cfg);
+    state.runner.sync_now();
+    Ok(())
+}
+
+/// "Locate folder" for a pair whose Drive folder went missing.
+#[tauri::command]
+pub async fn relocate_drive(state: State<'_, AppState>, id: String, remote_id: String) -> CmdResult<()> {
+    let mut cfg = state.cfg.lock().await;
+    let mut draft = cfg.clone();
+    service::relocate_drive(
+        &state.drive,
+        &mut draft,
+        &state.data_dir,
+        &id,
+        remote_id.trim(),
+        Os::current(),
+    )
+    .await?;
+    save(&state, &draft).await?;
+    *cfg = draft;
+    drop(cfg);
+    state.runner.sync_now();
+    Ok(())
+}
+
 /// Syncs every pair now.
 #[tauri::command]
 pub async fn sync_now(state: State<'_, AppState>) -> CmdResult<()> {

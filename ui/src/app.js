@@ -7,6 +7,7 @@ const STATE_LABELS = {
   error: "Needs attention",
   paused: "Paused",
   waiting: "Waiting",
+  missing: "Folder missing",
 };
 
 const ACTION_LABELS = {
@@ -20,6 +21,8 @@ const ACTION_LABELS = {
   warn: "Skipped",
   cleanup: "Cleaned recovery folder",
   signin: "Signed in",
+  missing: "Folder missing, paused",
+  resumed: "Mirroring resumed",
 };
 
 const TABS = ["folders", "devices", "activity", "settings"];
@@ -125,7 +128,8 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   let settingsLoaded = false;
   let loggingIn = false;
   let timer = null;
-  const add = { source: "all", stack: [], chosen: null, step: 1 };
+  // `relocate`: the pair whose missing Drive folder is being located (step 1 only).
+  const add = { source: "all", stack: [], chosen: null, step: 1, relocate: null };
 
   // ---------- static layout ----------
   const account = el("span", { id: "account", class: "muted" });
@@ -160,7 +164,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   const foldersTab = el(
     "section",
     { id: "tab-folders", role: "tabpanel" },
-    el("div", { class: "row-between" }, el("h2", { text: "Mirrored folders" }), el("button", { id: "add-pair", class: "btn primary", onclick: openAdd }, "Add folder")),
+    el("div", { class: "row-between" }, el("h2", { text: "Mirrored folders" }), el("button", { id: "add-pair", class: "btn primary", onclick: () => openAdd() }, "Add folder")),
     el("p", { class: "muted", text: "Each Google Drive folder is mirrored to a folder on this computer. Mirror the same Drive folder on your other computers to keep them all in step." }),
     pairsBox,
   );
@@ -244,7 +248,9 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     ),
   );
 
-  const appBox = el("div", { id: "app", hidden: true }, tablist, foldersTab, devicesTab, activityTab, settingsTab);
+  // Shown on every tab while a mirrored folder has gone missing (PAIR-009).
+  const attention = el("button", { id: "attention", class: "attention", type: "button", hidden: true, onclick: () => showTab("folders") });
+  const appBox = el("div", { id: "app", hidden: true }, attention, tablist, foldersTab, devicesTab, activityTab, settingsTab);
 
   // ---------- add-folder dialog (styled after Google Drive's "Move" dialog) ----------
   const PLACES = [
@@ -344,6 +350,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     syncNowBtn.hidden = appBox.hidden;
     account.textContent = state.signed_in ? `${state.email || "Signed in"} · ${state.device.name}` : "";
     renderPairs();
+    renderAttention();
     renderDevices();
     if (!settingsLoaded && state.signed_in) {
       settingsLoaded = true;
@@ -389,8 +396,9 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
           ),
           el("div", { class: "pair-summary", text: parts.join(" · ") }),
           st.state === "syncing" && st.progress ? progressBlock(st.progress) : null,
-          st.last_error ? el("div", { class: "pair-err", role: "alert", text: st.last_error }) : null,
-          el(
+          p.missing ? missingBlock(p) : null,
+          st.last_error && !p.missing ? el("div", { class: "pair-err", role: "alert", text: st.last_error }) : null,
+          p.missing ? null : el(
             "div",
             { class: "pair-actions" },
             el("button", { class: "btn small", "data-action": "open", onclick: () => run(() => api.openPath(p.local_path)) }, "Open folder"),
@@ -410,6 +418,67 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
         );
       }),
     );
+  }
+
+  function missingBlock(p) {
+    const m = p.missing;
+    const onDrive = m.side !== "local";
+    const title =
+      m.side === "local"
+        ? "The folder you are mirroring on this computer doesn't exist anymore"
+        : m.side === "drive_access"
+          ? "You can no longer edit the Google Drive folder you are mirroring"
+          : "The Google Drive folder you are mirroring doesn't exist anymore";
+    const detail =
+      m.side === "local"
+        ? `Nothing is at ${p.local_path}. It was moved, renamed or deleted, or its disk is unplugged.`
+        : m.side === "drive_access"
+          ? `"${p.remote_name}" is still on Drive, but its owner took away your edit access.`
+          : `"${p.remote_name}" was deleted, moved to the trash, or is no longer shared with you.`;
+    return el(
+      "div",
+      { class: "pair-missing", role: "alert", "data-missing": m.side },
+      el("div", { class: "pair-missing-title", text: `⚠ ${title}` }),
+      el("div", { class: "pair-missing-detail", text: detail }),
+      el("div", { class: "muted", text: `Mirroring is paused since ${new Date(m.since_ms).toLocaleString()} until you choose. Nothing was changed on either side.` }),
+      el(
+        "div",
+        { class: "pair-actions" },
+        el("button", { class: "btn small primary", "data-action": "locate", onclick: () => (onDrive ? locateDrive(p) : locateLocal(p)) }, onDrive ? "Locate folder on Drive" : "Locate folder"),
+        el(
+          "button",
+          {
+            class: "btn small danger",
+            "data-action": "remove",
+            onclick: () => {
+              if (api.confirm(`Remove "${p.remote_name}" from mirroring?\n\nNo files are deleted, on this computer or on Drive.`)) run(() => api.removePair(p.id));
+            },
+          },
+          "Remove from mirroring",
+        ),
+      ),
+    );
+  }
+
+  async function locateLocal(p) {
+    let path;
+    try {
+      path = await api.pickLocalFolder();
+    } catch (e) {
+      window.alert?.(message(e));
+      return;
+    }
+    if (path) await run(() => api.relocateLocal(p.id, path));
+  }
+
+  function locateDrive(p) {
+    openAdd(p);
+  }
+
+  function renderAttention() {
+    const n = state.pairs.filter((p) => p.missing).length;
+    attention.hidden = n === 0;
+    attention.textContent = n === 1 ? "⚠ 1 mirrored folder is missing and paused. Choose what to do →" : `⚠ ${n} mirrored folders are missing and paused. Choose what to do →`;
   }
 
   function progressBlock(p) {
@@ -571,8 +640,8 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   }
 
   // ----- add-folder flow -----
-  function openAdd() {
-    Object.assign(add, { source: "all", stack: [], chosen: null, step: 1 });
+  function openAdd(relocate = null) {
+    Object.assign(add, { source: "all", stack: [], chosen: null, step: 1, relocate: relocate && relocate.id ? relocate : null });
     addError.textContent = "";
     localPath.value = "";
     searchInput.value = "";
@@ -598,7 +667,11 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     stepLocal.hidden = add.step !== 2;
     addBack.hidden = add.step !== 2;
     const t = target();
-    addTitle.textContent = add.step === 1 ? "Choose a Google Drive folder" : `Mirror “${t ? t.name : ""}” to this computer`;
+    addTitle.textContent = add.relocate
+      ? `Locate the Drive folder for “${add.relocate.remote_name}”`
+      : add.step === 1
+        ? "Choose a Google Drive folder"
+        : `Mirror “${t ? t.name : ""}” to this computer`;
     addNext.textContent = add.step === 1 ? (t ? `Select “${t.name}”` : "Select") : "Start mirroring";
     addNext.disabled = add.step === 1 && !t;
     addHint.textContent = add.step === 1 ? "Click to select · double-click to open" : "";
@@ -803,6 +876,21 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
 
   async function addNextClick() {
     addError.textContent = "";
+    if (add.step === 1 && add.relocate) {
+      const t = target();
+      if (!t) return;
+      addNext.disabled = true;
+      try {
+        await api.relocateDrive(add.relocate.id, t.id);
+        closeAdd();
+        await refresh();
+      } catch (e) {
+        addError.textContent = message(e);
+      } finally {
+        addNext.disabled = false;
+      }
+      return;
+    }
     if (add.step === 1) {
       const t = target();
       if (!t) return;

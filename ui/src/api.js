@@ -14,6 +14,8 @@ export const pickRecoveryFolder = () => invoke("pick_folder");
 export const addPair = (remoteId, localPath) => invoke("add_pair", { remoteId, localPath });
 export const togglePair = (id) => invoke("toggle_pair", { id });
 export const removePair = (id) => invoke("remove_pair", { id });
+export const relocateLocal = (id, localPath) => invoke("relocate_local", { id, localPath });
+export const relocateDrive = (id, remoteId) => invoke("relocate_drive", { id, remoteId });
 export const syncNow = () => invoke("sync_now");
 export const saveSettings = (input) => invoke("save_settings", { input });
 export const setAutostart = (on) => invoke("set_autostart", { on });

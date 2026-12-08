@@ -546,8 +546,9 @@ async fn safe_003_local_root_missing_stops() {
     let e = Env::new(&r, "pc");
     six_files(&e, &r).await;
     fs::remove_dir_all(&e.pair.local_path).unwrap();
-    assert!(matches!(e.try_sync().await, Err(SyncError::SafetyStop(_))));
+    assert!(matches!(e.try_sync().await, Err(SyncError::LocalMissing(_))));
     assert!(!e.pair.local_path.exists(), "must not silently re-create");
+    assert_eq!(r.file_count(), 6, "nothing deleted on Drive");
 }
 
 #[tokio::test]

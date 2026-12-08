@@ -118,6 +118,8 @@ pub fn run() {
             commands::add_pair,
             commands::toggle_pair,
             commands::remove_pair,
+            commands::relocate_local,
+            commands::relocate_drive,
             commands::sync_now,
             commands::save_settings,
             commands::set_autostart,

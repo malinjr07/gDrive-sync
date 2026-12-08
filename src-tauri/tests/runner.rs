@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use gd_sync_lib::runner::{ChangeFeed, Runner};
-use gds_core::config::{Config, PairConfig};
+use gds_core::config::{Config, MissingSide, PairConfig};
 use gds_core::engine::{Action, Event};
 use gds_core::remote::{Props, Remote, RemoteError, RemoteFile};
 use gds_core::testing::{FakeRemote, ROOT};
@@ -70,6 +70,7 @@ async fn perf_001_idle_cycle_does_not_list_drive() {
         remote_owner: None,
         local_path: dir.path().join("mirror"),
         enabled: true,
+        missing: None,
     });
     cfg.save(&data).unwrap();
     let fake = FakeRemote::new();
@@ -108,6 +109,7 @@ async fn perf_007_progress_drives_ui_refresh_and_clears_after_run() {
         remote_owner: None,
         local_path: dir.path().join("mirror"),
         enabled: true,
+        missing: None,
     });
     cfg.save(&data).unwrap();
     let fake = FakeRemote::new();
@@ -201,4 +203,95 @@ async fn ui_015_repeated_skip_notices_are_shown_once_even_after_restart() {
     runner.note(err.clone());
     runner.note(err);
     assert_eq!(runner.activity_page(0, 50).total, 5);
+}
+
+fn one_pair(dir: &std::path::Path) -> std::path::PathBuf {
+    let data = dir.join("data");
+    let mut cfg = Config::load_or_init(&data, "pc").unwrap();
+    cfg.pairs.push(PairConfig {
+        id: "p1".into(),
+        remote_id: ROOT.into(),
+        remote_name: "Shared".into(),
+        remote_owner: None,
+        local_path: dir.join("mirror"),
+        enabled: true,
+        missing: None,
+    });
+    cfg.save(&data).unwrap();
+    data
+}
+
+/// PAIR-009: a deleted Drive folder pauses the pair until it comes back or the
+/// user acts; the pause survives a restart; nothing local is touched.
+#[tokio::test]
+async fn pair_009_deleted_drive_folder_pauses_until_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = one_pair(dir.path());
+    let fake = FakeRemote::new();
+    fake.web_put(ROOT, "a.txt", b"a", "Alice");
+    let remote = WithChanges {
+        inner: fake.clone(),
+        pending: Arc::new(AtomicUsize::new(0)),
+    };
+    let runner = Runner::new(data.clone(), remote.clone());
+    runner.cycle(true).await;
+    assert!(dir.path().join("mirror/a.txt").exists());
+
+    fake.trash_root();
+    runner.cycle(true).await;
+    assert_eq!(runner.status()["p1"].state, "missing");
+    let saved = Config::load_or_init(&data, "pc").unwrap();
+    let m = saved.pairs[0]
+        .missing
+        .clone()
+        .expect("saved, so it survives a restart");
+    assert_eq!(m.side, MissingSide::Drive);
+    assert!(m.message.contains("doesn't exist anymore"), "{}", m.message);
+    assert!(dir.path().join("mirror/a.txt").exists(), "local files untouched");
+
+    // While paused nothing is listed or synced.
+    let lists = fake.list_calls();
+    let runner = Runner::new(data.clone(), remote.clone()); // restart
+    runner.cycle(true).await;
+    assert_eq!(runner.status()["p1"].state, "missing");
+    assert_eq!(fake.list_calls(), lists);
+
+    // Restored from the trash: resumes by itself.
+    fake.untrash_root();
+    runner.cycle(true).await;
+    assert_eq!(runner.status()["p1"].state, "idle");
+    assert!(Config::load_or_init(&data, "pc").unwrap().pairs[0]
+        .missing
+        .is_none());
+    assert!(runner.events(50).iter().any(|e| e.action == Action::Missing));
+    assert!(runner.events(50).iter().any(|e| e.action == Action::Resumed));
+}
+
+/// PAIR-009: a missing local folder pauses the pair and nothing on Drive changes;
+/// when the disk is plugged in again it resumes.
+#[tokio::test]
+async fn pair_009_missing_local_folder_pauses_until_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = one_pair(dir.path());
+    let fake = FakeRemote::new();
+    fake.web_put(ROOT, "a.txt", b"a", "Alice");
+    let remote = WithChanges {
+        inner: fake.clone(),
+        pending: Arc::new(AtomicUsize::new(0)),
+    };
+    let runner = Runner::new(data.clone(), remote);
+    runner.cycle(true).await;
+    let mirror = dir.path().join("mirror");
+    std::fs::rename(&mirror, dir.path().join("elsewhere")).unwrap();
+
+    runner.cycle(true).await;
+    assert_eq!(runner.status()["p1"].state, "missing");
+    let cfg = Config::load_or_init(&data, "pc").unwrap();
+    assert_eq!(cfg.pairs[0].missing.as_ref().unwrap().side, MissingSide::Local);
+    assert!(!mirror.exists(), "not re-created");
+    assert!(fake.find("a.txt").is_some(), "nothing deleted on Drive");
+
+    std::fs::rename(dir.path().join("elsewhere"), &mirror).unwrap();
+    runner.cycle(true).await;
+    assert_eq!(runner.status()["p1"].state, "idle");
 }

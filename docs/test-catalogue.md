@@ -84,7 +84,7 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 |---|---|---|---|
 | SAFE-001 | Local folder emptied (e.g. unmounted disk) with ≥5 synced files: run stops with a safety error and trashes nothing on Drive | integration | engine.rs |
 | SAFE-002 | Drive folder emptied with ≥5 synced files: run stops and deletes nothing locally | integration | engine.rs |
-| SAFE-003 | Local root folder missing after earlier syncs: safety stop, folder is not silently re-created and refilled | integration | engine.rs |
+| SAFE-003 | Local root folder missing after earlier syncs: the run stops (LocalMissing), the folder is not silently re-created and refilled, nothing is deleted on Drive | integration | engine.rs |
 | SAFE-004 | Drive listing fails half-way (network error): run aborts before any delete or recovery move | integration | engine.rs |
 | SAFE-005 | Crash mid-run (Drive fails after N operations): the next run finishes the job with no duplicates and no lost files | integration | engine.rs |
 | SAFE-006 | State file is written atomically (temp file + rename); a leftover temp file never replaces good state | unit | `tests/state.rs` |
@@ -125,6 +125,9 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | PAIR-006 | View-only Drive folders are rejected; edit-access folders (owned or shared) are accepted | integration | `src-tauri` command tests |
 | PAIR-007 | Removing a pair deletes its sync state but no files | integration | src-tauri |
 | PAIR-008 | Pasted Drive links (`/folders/<id>`, `?id=<id>`, bare ID) resolve; other text is rejected | unit | `crates/gds-drive/tests/links.rs` |
+| PAIR-009 | A mirrored folder that disappears (local folder moved / renamed / deleted / disk unplugged; Drive folder deleted, trashed, unshared, or edit access lost) pauses that pair with an alert and a banner; the pause is saved and survives a restart; nothing is listed, synced or deleted while paused; if the folder comes back by itself the pair resumes; a Drive folder that is only moved or renamed keeps syncing (mirroring follows its ID) | integration + ui | `src-tauri` runner tests, ui.test.js |
+| PAIR-010 | "Locate folder" (this computer) points the pair at an existing folder, refuses relative paths, non-folders and overlaps with other pairs, clears the alert and resets sync state so the next run merges without deleting | integration | `src-tauri` service tests |
+| PAIR-011 | "Locate folder on Drive" points the pair at another editable Drive folder through the Drive picker, refuses folders already mirrored and invalid IDs, keeps the local folder, clears the alert and resets sync state | integration + ui | `src-tauri` service tests, ui.test.js |
 | SET-001 | Device name: 1–60 characters after trimming | unit | config.rs |
 | SET-002 | Retention 0–3650 days; check interval 10–3600 seconds | unit | config.rs |
 | SET-003 | Defaults on first run: device name = host name, recovery inside the data folder, 30 days, 30 seconds | unit | config.rs |

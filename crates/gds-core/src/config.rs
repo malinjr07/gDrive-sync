@@ -28,6 +28,33 @@ pub struct PairConfig {
     /// Whether syncing is on.
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Set when one side of the pair disappeared; syncing waits for the user (PAIR-009).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<Missing>,
+}
+
+/// Which side of a pair is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingSide {
+    /// The folder on this computer is not at its path (moved, renamed, deleted, disk unplugged).
+    Local,
+    /// The Drive folder was deleted, trashed, or is no longer shared with the user.
+    Drive,
+    /// The Drive folder is still there but the user lost edit access.
+    DriveAccess,
+}
+
+/// A pair whose folder disappeared. The pair stays paused until the user locates
+/// the folder or stops mirroring it, or the folder comes back by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Missing {
+    /// Which side.
+    pub side: MissingSide,
+    /// When it was noticed (Unix ms).
+    pub since_ms: i64,
+    /// What to show the user.
+    pub message: String,
 }
 
 fn yes() -> bool {
@@ -173,6 +200,19 @@ impl Config {
         local: &Path,
         os: Os,
     ) -> Result<(), ConfigError> {
+        self.check_pair(None, data_dir, remote_id, local, os)
+    }
+
+    /// Like [`Self::check_new_pair`], for moving pair `id` to a new local folder or
+    /// Drive folder: the pair itself is not counted as an overlap (PAIR-010).
+    pub fn check_pair(
+        &self,
+        except: Option<&str>,
+        data_dir: &Path,
+        remote_id: &str,
+        local: &Path,
+        os: Os,
+    ) -> Result<(), ConfigError> {
         if !local.is_absolute() {
             return Err(invalid("Choose a full local folder path."));
         }
@@ -184,7 +224,7 @@ impl Config {
         if overlaps(local, data_dir, os) {
             return Err(invalid("Pick a folder outside the app's own data folder."));
         }
-        for p in &self.pairs {
+        for p in self.pairs.iter().filter(|p| Some(p.id.as_str()) != except) {
             if p.remote_id == remote_id {
                 return Err(invalid("This Drive folder is already mirrored on this device."));
             }

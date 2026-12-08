@@ -37,6 +37,8 @@ function fakeApi(state) {
     getActivity: vi.fn(async () => []),
     openPath: vi.fn(async () => {}),
     quit: vi.fn(async () => {}),
+    relocateLocal: vi.fn(async () => {}),
+    relocateDrive: vi.fn(async () => {}),
     confirm: vi.fn(() => true),
   };
 }
@@ -375,6 +377,47 @@ describe("UI-014 live sync progress", () => {
     expect(blocks.length).toBe(1);
     expect(blocks[0].textContent).toContain("Transferring 5 of 10 files");
     expect(blocks[0].querySelector("progress").getAttribute("value")).toBe("500");
+  });
+});
+
+describe("PAIR-009 missing folder alert", () => {
+  const missing = (side) => pair({ missing: { side, since_ms: 1_796_472_000_000, message: "gone" }, status: { state: "missing", last_error: "gone", last: {} } });
+
+  it("pauses with a banner and offers Locate / Remove for a local folder", async () => {
+    const api = fakeApi(() => baseState({ pairs: [missing("local"), pair({ id: "p2" })] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect(visible("#attention")).toBe(true);
+    expect($("#attention").textContent).toContain("1 mirrored folder is missing");
+    const card = $("[data-pair='p1']");
+    expect(card.querySelector("[data-missing='local']").textContent).toContain("doesn't exist anymore");
+    expect(card.querySelector("[data-action='toggle']")).toBeNull(); // no plain Pause/Resume while missing
+    expect($("[data-pair='p2'] [data-missing]")).toBeNull();
+
+    await click("[data-pair='p1'] [data-action='locate']");
+    expect(api.pickLocalFolder).toHaveBeenCalled();
+    expect(api.relocateLocal).toHaveBeenCalledWith("p1", "/home/u/Work");
+
+    await click("[data-pair='p1'] [data-action='remove']");
+    expect(api.removePair).toHaveBeenCalledWith("p1");
+  });
+
+  it("locates a Drive folder through the Drive picker", async () => {
+    const api = fakeApi(() => baseState({ pairs: [missing("drive")] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect($("[data-missing='drive']").textContent).toContain("Google Drive folder");
+    await click("[data-action='locate']");
+    expect(visible("#add-dialog")).toBe(true);
+    expect($("#add-title").textContent).toContain("Locate the Drive folder");
+    expect(api.relocateLocal).not.toHaveBeenCalled();
+  });
+
+  it("hides the banner when nothing is missing", async () => {
+    const api = fakeApi(() => baseState({ pairs: [pair()] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect(visible("#attention")).toBe(false);
   });
 });
 

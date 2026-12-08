@@ -25,6 +25,7 @@ fn with_pair(local: &Path) -> Config {
         remote_owner: None,
         local_path: local.to_path_buf(),
         enabled: true,
+        missing: None,
     });
     c
 }

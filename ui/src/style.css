@@ -123,3 +123,10 @@ hr { border: none; border-top: 1px solid var(--line); margin: 20px 0; }
 .pair-progress { margin-top: 8px; }
 .pair-progress-text { font-size: 13px; margin-bottom: 4px; }
 .pair-progress progress { width: 100%; height: 6px; accent-color: #1a73e8; }
+
+/* Missing folder alert (PAIR-006) */
+.attention { display: block; width: 100%; text-align: left; margin: 0 0 12px; padding: 10px 14px; border: 1px solid #f9ab00; background: #fef7e0; color: #7a4f01; border-radius: 8px; font-weight: 600; cursor: pointer; }
+.pair-missing { margin-top: 10px; padding: 12px 14px; border: 1px solid #f9ab00; background: #fef7e0; border-radius: 8px; }
+.pair-missing-title { font-weight: 600; color: #7a4f01; margin-bottom: 4px; }
+.pair-missing-detail { margin-bottom: 4px; }
+.badge.missing { background: #fef7e0; color: #7a4f01; }

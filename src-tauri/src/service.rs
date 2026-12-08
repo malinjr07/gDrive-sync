@@ -82,9 +82,90 @@ pub async fn add_pair<R: Remote>(
         remote_owner: if f.owned_by_me { None } else { f.owner },
         local_path: local.to_path_buf(),
         enabled: true,
+        missing: None,
     };
     cfg.pairs.push(pair.clone());
     Ok(pair)
+}
+
+/// "Locate folder" for a pair whose local folder went missing: points it at `local`,
+/// an existing folder, and clears the alert. The old sync state is dropped so the
+/// first run merges both sides without deleting anything (PAIR-010).
+pub fn relocate_local(
+    cfg: &mut Config,
+    data_dir: &Path,
+    id: &str,
+    local: &Path,
+    os: Os,
+) -> Result<(), String> {
+    if !local.is_absolute() {
+        return Err("Choose a full local folder path.".into());
+    }
+    if !local.is_dir() {
+        return Err(format!("{} is not a folder on this computer.", local.display()));
+    }
+    let remote_id = cfg
+        .pairs
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.remote_id.clone())
+        .ok_or("No such folder pair.")?;
+    cfg.check_pair(Some(id), data_dir, &remote_id, local, os)
+        .map_err(|e| e.to_string())?;
+    let p = cfg
+        .pairs
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or("No such folder pair.")?;
+    p.local_path = local.to_path_buf();
+    p.missing = None;
+    PairState::delete(data_dir, id).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// "Locate folder" for a pair whose Drive folder went missing: points it at another
+/// Drive folder the user can edit, and clears the alert. The old sync state is
+/// dropped so the first run merges both sides without deleting anything (PAIR-011).
+pub async fn relocate_drive<R: Remote>(
+    remote: &R,
+    cfg: &mut Config,
+    data_dir: &Path,
+    id: &str,
+    remote_id: &str,
+    os: Os,
+) -> Result<(), String> {
+    if !valid_drive_id(remote_id) {
+        return Err("That is not a valid Google Drive folder ID.".into());
+    }
+    let local = cfg
+        .pairs
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.local_path.clone())
+        .ok_or("No such folder pair.")?;
+    let f = remote
+        .get_file(remote_id)
+        .await
+        .map_err(|e| format!("Could not open the Drive folder: {e}"))?;
+    if !f.is_folder() || f.trashed {
+        return Err("Pick a Google Drive folder, not a file.".into());
+    }
+    if !f.can_add_children {
+        return Err("You only have view access to this folder. Two-way mirroring needs edit access.".into());
+    }
+    cfg.check_pair(Some(id), data_dir, &f.id, &local, os)
+        .map_err(|e| e.to_string())?;
+    let p = cfg
+        .pairs
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or("No such folder pair.")?;
+    p.remote_id = f.id;
+    p.remote_name = f.name;
+    p.remote_owner = if f.owned_by_me { None } else { f.owner };
+    p.missing = None;
+    PairState::delete(data_dir, id).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Removes a pair and its sync state. Files stay where they are.

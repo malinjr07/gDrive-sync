@@ -320,6 +320,11 @@ impl FakeRemote {
         self.inner.lock().unwrap().files.get_mut(ROOT).unwrap().trashed = true;
     }
 
+    /// Restores the root folder from the trash.
+    pub fn untrash_root(&self) {
+        self.inner.lock().unwrap().files.get_mut(ROOT).unwrap().trashed = false;
+    }
+
     /// Every operation after the next `n` fails with a network error.
     pub fn fail_after(&self, n: usize) {
         let mut g = self.inner.lock().unwrap();

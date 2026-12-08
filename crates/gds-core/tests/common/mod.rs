@@ -54,6 +54,7 @@ impl Env {
             remote_owner: None,
             local_path: local,
             enabled: true,
+            missing: None,
         };
         let syncer = Syncer {
             remote: remote.clone(),

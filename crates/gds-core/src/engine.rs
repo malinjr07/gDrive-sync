@@ -58,6 +58,10 @@ pub enum Action {
     Cleanup,
     /// The user signed in to Google.
     Signin,
+    /// A pair was paused because its folder disappeared.
+    Missing,
+    /// A paused pair's folder is back (found again or located by the user).
+    Resumed,
 }
 
 /// One line of the activity log.
@@ -123,6 +127,8 @@ pub enum SyncError {
     SafetyStop(String),
     /// The Drive folder is gone or trashed.
     RemoteMissing,
+    /// The local folder is not at its path although it was synced before.
+    LocalMissing(PathBuf),
     /// The user no longer has edit access to the Drive folder.
     NoEditAccess,
     /// Drive failed before any change was made.
@@ -137,7 +143,17 @@ impl fmt::Display for SyncError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SafetyStop(m) => write!(f, "Safety stop: {m}"),
-            Self::RemoteMissing => write!(f, "The Drive folder was deleted or is no longer a folder."),
+            Self::RemoteMissing => write!(
+                f,
+                "The Google Drive folder you are mirroring doesn't exist anymore. It was deleted, \
+                 moved to the trash, or is no longer shared with you."
+            ),
+            Self::LocalMissing(p) => write!(
+                f,
+                "The folder you are mirroring on this computer doesn't exist anymore at {}. It was \
+                 moved, renamed or deleted, or its disk is unplugged.",
+                p.display()
+            ),
             Self::NoEditAccess => write!(f, "You no longer have edit access to this Drive folder."),
             Self::Remote(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "Local folder error: {e}"),
@@ -603,12 +619,7 @@ impl<R: Remote> Syncer<R> {
         }
         match fs::metadata(&pair.local_path) {
             Ok(m) if m.is_dir() => {}
-            _ if !st.entries.is_empty() => {
-                return Err(SyncError::SafetyStop(format!(
-                    "the local folder {} is missing (is a drive unplugged?). Nothing was changed.",
-                    pair.local_path.display()
-                )));
-            }
+            _ if !st.entries.is_empty() => return Err(SyncError::LocalMissing(pair.local_path.clone())),
             _ => fs::create_dir_all(&pair.local_path)?,
         }
 

@@ -1,10 +1,12 @@
-//! PAIR-006, PAIR-007, SEC-009, SEC-010 (docs/test-catalogue.md).
+//! PAIR-006, PAIR-007, PAIR-010, PAIR-011, SEC-009, SEC-010 (docs/test-catalogue.md).
 #![allow(missing_docs, clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
 
-use gd_sync_lib::service::{add_pair, apply_settings, check_open_path, remove_pair, SettingsInput};
-use gds_core::config::Config;
+use gd_sync_lib::service::{
+    add_pair, apply_settings, check_open_path, relocate_drive, relocate_local, remove_pair, SettingsInput,
+};
+use gds_core::config::{Config, Missing, MissingSide};
 use gds_core::names::Os;
 use gds_core::state::PairState;
 use gds_core::testing::{FakeRemote, ROOT};
@@ -284,4 +286,100 @@ fn xfer_007_parallel_settings_are_validated_and_saved() {
     }
     apply_settings(&mut cfg, mk(50, 250), Os::current()).unwrap();
     assert_eq!((cfg.parallel_files, cfg.parallel_mb), (50, 250));
+}
+
+fn mark_missing(cfg: &mut Config, side: MissingSide) {
+    cfg.pairs[0].missing = Some(Missing {
+        side,
+        since_ms: 1,
+        message: "gone".into(),
+    });
+}
+
+/// PAIR-010: "Locate folder" on this computer.
+#[tokio::test]
+async fn pair_010_locate_moved_local_folder() {
+    let (dir, mut cfg) = setup();
+    let r = FakeRemote::new();
+    let data = dir.path().join("data");
+    let other_drive = r.add_folder(ROOT, "other");
+    add_pair(&r, &mut cfg, &data, ROOT, &dir.path().join("a"), Os::current())
+        .await
+        .unwrap();
+    add_pair(
+        &r,
+        &mut cfg,
+        &data,
+        &other_drive,
+        &dir.path().join("b"),
+        Os::current(),
+    )
+    .await
+    .unwrap();
+    let id = cfg.pairs[0].id.clone();
+    let mut st = PairState::default();
+    st.root_id = ROOT.into();
+    st.save(&PairState::path_for(&data, &id)).unwrap();
+    // The user moved the folder.
+    std::fs::rename(dir.path().join("a"), dir.path().join("moved")).unwrap();
+    mark_missing(&mut cfg, MissingSide::Local);
+
+    // Not a folder / inside another pair / relative: refused, nothing changes.
+    for bad in [
+        dir.path().join("nope"),
+        dir.path().join("b/inner"),
+        PathBuf::from("rel"),
+    ] {
+        let _ = std::fs::create_dir_all(dir.path().join("b/inner"));
+        assert!(
+            relocate_local(&mut cfg, &data, &id, &bad, Os::current()).is_err(),
+            "{bad:?}"
+        );
+        assert!(cfg.pairs[0].missing.is_some());
+    }
+
+    relocate_local(&mut cfg, &data, &id, &dir.path().join("moved"), Os::current()).unwrap();
+    assert_eq!(cfg.pairs[0].local_path, dir.path().join("moved"));
+    assert!(cfg.pairs[0].missing.is_none(), "alert cleared");
+    assert!(
+        !PairState::path_for(&data, &id).exists(),
+        "state reset so the next run merges without deleting"
+    );
+}
+
+/// PAIR-011: "Locate folder" on Drive.
+#[tokio::test]
+async fn pair_011_locate_drive_folder() {
+    let (dir, mut cfg) = setup();
+    let r = FakeRemote::new();
+    let data = dir.path().join("data");
+    let old = r.add_folder(ROOT, "old");
+    let taken = r.add_folder(ROOT, "taken");
+    let new = r.add_folder(ROOT, "new home");
+    add_pair(&r, &mut cfg, &data, &old, &dir.path().join("a"), Os::current())
+        .await
+        .unwrap();
+    add_pair(&r, &mut cfg, &data, &taken, &dir.path().join("b"), Os::current())
+        .await
+        .unwrap();
+    let id = cfg.pairs[0].id.clone();
+    mark_missing(&mut cfg, MissingSide::Drive);
+
+    let err = relocate_drive(&r, &mut cfg, &data, &id, &taken, Os::current())
+        .await
+        .unwrap_err();
+    assert!(err.contains("already mirrored"), "{err}");
+    assert!(relocate_drive(&r, &mut cfg, &data, &id, "bad id!", Os::current())
+        .await
+        .is_err());
+    assert!(cfg.pairs[0].missing.is_some());
+
+    relocate_drive(&r, &mut cfg, &data, &id, &new, Os::current())
+        .await
+        .unwrap();
+    let p = &cfg.pairs[0];
+    assert_eq!(p.remote_id, new);
+    assert_eq!(p.remote_name, "new home");
+    assert_eq!(p.local_path, dir.path().join("a"), "local folder unchanged");
+    assert!(p.missing.is_none());
 }
