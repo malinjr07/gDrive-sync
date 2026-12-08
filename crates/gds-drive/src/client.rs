@@ -57,6 +57,21 @@ impl Default for ClientOptions {
     }
 }
 
+/// One step of a folder's path.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PathNode {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    parents: Vec<String>,
+    #[serde(default)]
+    owned_by_me: bool,
+    #[serde(default)]
+    drive_id: Option<String>,
+}
+
 /// Signed-in user, from `about`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -532,6 +547,74 @@ impl<T: TokenProvider> DriveClient<T> {
             escape_query(text)
         );
         self.query_ordered(&q, "name", 100).await
+    }
+
+    /// Where a Drive folder sits, top first, for display (NET-021):
+    /// `["My Drive", "Work", "Reels"]`, `["Shared drives", "Team", "Assets"]`,
+    /// `["Shared with me", "From Ana"]` or `["Computers", "Laptop", "Docs"]`.
+    pub async fn folder_path(&self, id: &str) -> Result<Vec<String>, RemoteError> {
+        let my_root = self.path_node("root").await.map(|n| n.id).unwrap_or_default();
+        let mut names = Vec::new();
+        let mut cur = self.path_node(id).await?;
+        for _ in 0..64 {
+            if !my_root.is_empty() && cur.id == my_root {
+                names.push("My Drive".to_string());
+                break;
+            }
+            if cur.drive_id.as_deref() == Some(cur.id.as_str()) {
+                let name = self
+                    .drive_name(&cur.id)
+                    .await
+                    .unwrap_or_else(|_| cur.name.clone());
+                names.push(name);
+                names.push("Shared drives".to_string());
+                break;
+            }
+            names.push(cur.name.clone());
+            let Some(parent) = cur.parents.first().cloned() else {
+                // A top-level folder outside My Drive: a backed-up computer if it is
+                // ours, otherwise something shared with us.
+                names.push(
+                    if cur.owned_by_me {
+                        "Computers"
+                    } else {
+                        "Shared with me"
+                    }
+                    .to_string(),
+                );
+                break;
+            };
+            match self.path_node(&parent).await {
+                Ok(n) => cur = n,
+                // We cannot see above this folder: it was shared with us.
+                Err(RemoteError::NotFound(_) | RemoteError::Forbidden(_)) => {
+                    names.push("Shared with me".to_string());
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        names.reverse();
+        Ok(names)
+    }
+
+    async fn path_node(&self, id: &str) -> Result<PathNode, RemoteError> {
+        let mut u = self.url(&self.api, &["files", id])?;
+        u.query_pairs_mut()
+            .append_pair("supportsAllDrives", "true")
+            .append_pair("fields", "id,name,parents,ownedByMe,driveId");
+        self.get_json::<PathNode>(u).await
+    }
+
+    async fn drive_name(&self, id: &str) -> Result<String, RemoteError> {
+        #[derive(Deserialize)]
+        struct DriveName {
+            #[serde(default)]
+            name: String,
+        }
+        let mut u = self.url(&self.api, &["drives", id])?;
+        u.query_pairs_mut().append_pair("fields", "name");
+        Ok(self.get_json::<DriveName>(u).await?.name)
     }
 
     /// Shared drives the user is a member of, shown as folders.

@@ -43,6 +43,9 @@ pub struct PairState {
     /// Drive folder ID this state belongs to.
     #[serde(default)]
     pub root_id: String,
+    /// Local folder this state belongs to. Older state files have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_root: Option<String>,
     /// Entries by match key.
     #[serde(default)]
     pub entries: BTreeMap<String, StateEntry>,

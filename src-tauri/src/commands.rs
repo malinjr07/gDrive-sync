@@ -294,6 +294,10 @@ pub async fn add_pair(
         Os::current(),
     )
     .await?;
+    let path = state.drive.folder_path(&pair.remote_id).await.unwrap_or_default();
+    if let Some(p) = draft.pairs.iter_mut().find(|p| p.id == pair.id) {
+        p.remote_path = path;
+    }
     save(&state, &draft).await?;
     *cfg = draft;
     drop(cfg);
@@ -358,6 +362,9 @@ pub async fn relocate_drive(state: State<'_, AppState>, id: String, remote_id: S
         Os::current(),
     )
     .await?;
+    if let Some(p) = draft.pairs.iter_mut().find(|p| p.id == id) {
+        p.remote_path = state.drive.folder_path(&p.remote_id).await.unwrap_or_default();
+    }
     save(&state, &draft).await?;
     *cfg = draft;
     drop(cfg);

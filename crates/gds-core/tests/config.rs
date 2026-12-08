@@ -23,6 +23,7 @@ fn with_pair(local: &Path) -> Config {
         remote_id: "r1".into(),
         remote_name: "Work".into(),
         remote_owner: None,
+        remote_path: Vec::new(),
         local_path: local.to_path_buf(),
         enabled: true,
         missing: None,

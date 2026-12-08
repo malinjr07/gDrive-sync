@@ -130,3 +130,10 @@ hr { border: none; border-top: 1px solid var(--line); margin: 20px 0; }
 .pair-missing-title { font-weight: 600; color: #7a4f01; margin-bottom: 4px; }
 .pair-missing-detail { margin-bottom: 4px; }
 .badge.missing { background: #fef7e0; color: #7a4f01; }
+
+/* Where each pair is mirrored (PAIR-013) */
+.pair-where { display: grid; gap: 2px; margin: 6px 0 4px; font-size: 13px; }
+.where-row { display: flex; gap: 8px; min-width: 0; }
+.where-label { flex: 0 0 104px; color: #5f6368; }
+.where-path { min-width: 0; overflow-wrap: anywhere; }
+.pair-actions { flex-wrap: wrap; }

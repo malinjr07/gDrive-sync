@@ -52,6 +52,7 @@ impl Env {
             remote_id: ROOT.into(),
             remote_name: "Shared".into(),
             remote_owner: None,
+            remote_path: Vec::new(),
             local_path: local,
             enabled: true,
             missing: None,

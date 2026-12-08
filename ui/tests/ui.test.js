@@ -147,6 +147,48 @@ describe("UI-002 folder list", () => {
   });
 });
 
+describe("PAIR-012 / PAIR-013 where each folder is mirrored", () => {
+  it("shows the full Drive path and the local path", async () => {
+    const api = fakeApi(() => baseState({ pairs: [pair({ remote_path: ["Shared drives", "Team", "Client Projects"] }), pair({ id: "p2", remote_name: "Old" })] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect($("[data-pair='p1'] [data-where='drive']").textContent).toContain("Shared drives › Team › Client Projects");
+    expect($("[data-pair='p1'] [data-where='local']").textContent).toContain("/home/u/Clients");
+    // Before the path is known, the folder name is shown.
+    expect($("[data-pair='p2'] [data-where='drive']").textContent).toContain("Old");
+  });
+
+  it("changes the local folder of an active pair", async () => {
+    const api = fakeApi(() => baseState({ pairs: [pair()] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-pair='p1'] [data-action='change-local']");
+    expect(api.confirm).toHaveBeenCalled();
+    expect(api.relocateLocal).toHaveBeenCalledWith("p1", "/home/u/Work");
+  });
+
+  it("does nothing when the change is not confirmed", async () => {
+    const api = fakeApi(() => baseState({ pairs: [pair()] }));
+    api.confirm.mockReturnValue(false);
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-pair='p1'] [data-action='change-local']");
+    await click("[data-pair='p1'] [data-action='change-drive']");
+    expect(api.pickLocalFolder).not.toHaveBeenCalled();
+    expect(api.relocateLocal).not.toHaveBeenCalled();
+    expect(visible("#add-dialog")).toBe(false);
+  });
+
+  it("opens the Drive picker to change the Drive folder", async () => {
+    const api = fakeApi(() => baseState({ pairs: [pair()] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-pair='p1'] [data-action='change-drive']");
+    expect(visible("#add-dialog")).toBe(true);
+    expect($("#add-title").textContent).toContain("Choose a new Drive folder for /home/u/Clients");
+  });
+});
+
 describe("UI-003 / UI-004 add-folder flow", () => {
   it("greys out view-only folders and adds an editable one", async () => {
     const api = fakeApi(() => baseState());

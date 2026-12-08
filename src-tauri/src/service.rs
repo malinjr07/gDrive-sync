@@ -80,6 +80,7 @@ pub async fn add_pair<R: Remote>(
         remote_id: f.id,
         remote_name: f.name,
         remote_owner: if f.owned_by_me { None } else { f.owner },
+        remote_path: Vec::new(),
         local_path: local.to_path_buf(),
         enabled: true,
         missing: None,
@@ -163,6 +164,7 @@ pub async fn relocate_drive<R: Remote>(
     p.remote_id = f.id;
     p.remote_name = f.name;
     p.remote_owner = if f.owned_by_me { None } else { f.owner };
+    p.remote_path = Vec::new();
     p.missing = None;
     PairState::delete(data_dir, id).map_err(|e| e.to_string())?;
     Ok(())

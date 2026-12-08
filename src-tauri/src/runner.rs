@@ -28,6 +28,8 @@ pub trait ChangeFeed: Send + Sync {
     /// Number of changes since `token` and the new position.
     fn changes_since(&self, token: &str)
         -> impl Future<Output = Result<(usize, String), RemoteError>> + Send;
+    /// Where a Drive folder sits, top first (e.g. My Drive › Work › Reels).
+    fn folder_path(&self, id: &str) -> impl Future<Output = Result<Vec<String>, RemoteError>> + Send;
 }
 
 impl<T: TokenProvider + 'static> ChangeFeed for DriveClient<T> {
@@ -36,6 +38,9 @@ impl<T: TokenProvider + 'static> ChangeFeed for DriveClient<T> {
     }
     async fn changes_since(&self, token: &str) -> Result<(usize, String), RemoteError> {
         DriveClient::changes_since(self, token).await
+    }
+    async fn folder_path(&self, id: &str) -> Result<Vec<String>, RemoteError> {
+        DriveClient::folder_path(self, id).await
     }
 }
 
@@ -447,6 +452,9 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             if let Ok(mut g) = self.last_full.lock() {
                 g.insert(p.id.clone(), Instant::now());
             }
+            if result.is_ok() && (remote_dirty || p.remote_path.is_empty()) {
+                self.refresh_path(p).await;
+            }
             match result {
                 Ok(res) => {
                     let errors = res.errors;
@@ -512,6 +520,33 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                 self.remote.get_file(&p.remote_id).await,
                 Ok(f) if f.is_folder() && !f.trashed && f.can_add_children
             ),
+        }
+    }
+
+    /// Updates the Drive path (and name) shown for a pair, e.g. after the folder was
+    /// moved or renamed on Drive (PAIR-013). Failures just keep the old path.
+    async fn refresh_path(&self, p: &PairConfig) {
+        let Ok(path) = self.remote.folder_path(&p.remote_id).await else {
+            return;
+        };
+        if path.is_empty() || path == p.remote_path {
+            return;
+        }
+        let mut cfg = self.cfg.lock().await;
+        let mut draft = cfg.clone();
+        let Some(q) = draft
+            .pairs
+            .iter_mut()
+            .find(|q| q.id == p.id && q.remote_id == p.remote_id)
+        else {
+            return;
+        };
+        if let Some(name) = path.last() {
+            q.remote_name.clone_from(name);
+        }
+        q.remote_path = path;
+        if draft.save(&self.data_dir).is_ok() {
+            *cfg = draft;
         }
     }
 

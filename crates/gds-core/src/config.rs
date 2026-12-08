@@ -23,6 +23,10 @@ pub struct PairConfig {
     /// Owner, when the folder is shared with the user.
     #[serde(default)]
     pub remote_owner: Option<String>,
+    /// Where the Drive folder sits, top first, e.g. `["My Drive", "Work", "Reels"]`.
+    /// Refreshed when Drive changes, so a moved folder shows its new place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_path: Vec<String>,
     /// Absolute local folder.
     pub local_path: PathBuf,
     /// Whether syncing is on.

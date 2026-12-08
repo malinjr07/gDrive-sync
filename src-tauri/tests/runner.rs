@@ -25,6 +25,24 @@ impl ChangeFeed for WithChanges {
     async fn changes_since(&self, _t: &str) -> Result<(usize, String), RemoteError> {
         Ok((self.pending.swap(0, Ordering::SeqCst), "t1".into()))
     }
+    async fn folder_path(&self, id: &str) -> Result<Vec<String>, RemoteError> {
+        // Walk up through the fake Drive; its root plays "My Drive".
+        let mut names = Vec::new();
+        let mut cur = self.inner.get_file(id).await?;
+        loop {
+            if cur.id == ROOT {
+                names.push("My Drive".to_string());
+                break;
+            }
+            names.push(cur.name.clone());
+            let Some(p) = cur.parents.first().cloned() else {
+                break;
+            };
+            cur = self.inner.get_file(&p).await?;
+        }
+        names.reverse();
+        Ok(names)
+    }
 }
 
 impl Remote for WithChanges {
@@ -68,6 +86,7 @@ async fn perf_001_idle_cycle_does_not_list_drive() {
         remote_id: ROOT.into(),
         remote_name: "Shared".into(),
         remote_owner: None,
+        remote_path: Vec::new(),
         local_path: dir.path().join("mirror"),
         enabled: true,
         missing: None,
@@ -107,6 +126,7 @@ async fn perf_007_progress_drives_ui_refresh_and_clears_after_run() {
         remote_id: ROOT.into(),
         remote_name: "Shared".into(),
         remote_owner: None,
+        remote_path: Vec::new(),
         local_path: dir.path().join("mirror"),
         enabled: true,
         missing: None,
@@ -213,6 +233,7 @@ fn one_pair(dir: &std::path::Path) -> std::path::PathBuf {
         remote_id: ROOT.into(),
         remote_name: "Shared".into(),
         remote_owner: None,
+        remote_path: Vec::new(),
         local_path: dir.join("mirror"),
         enabled: true,
         missing: None,
@@ -293,5 +314,45 @@ async fn pair_009_missing_local_folder_pauses_until_back() {
 
     std::fs::rename(dir.path().join("elsewhere"), &mirror).unwrap();
     runner.cycle(true).await;
+    assert_eq!(runner.status()["p1"].state, "idle");
+}
+
+/// PAIR-013: each pair shows where it sits on Drive, and follows a move.
+#[tokio::test]
+async fn pair_013_drive_path_is_shown_and_follows_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let fake = FakeRemote::new();
+    let work = fake.add_folder(ROOT, "Work");
+    let reels = fake.add_folder(&work, "Reels");
+    let archive = fake.add_folder(ROOT, "Archive");
+    let mut cfg = Config::load_or_init(&data, "pc").unwrap();
+    cfg.pairs.push(PairConfig {
+        id: "p1".into(),
+        remote_id: reels.clone(),
+        remote_name: "Reels".into(),
+        remote_owner: None,
+        remote_path: Vec::new(),
+        local_path: dir.path().join("mirror"),
+        enabled: true,
+        missing: None,
+    });
+    cfg.save(&data).unwrap();
+    let remote = WithChanges {
+        inner: fake.clone(),
+        pending: Arc::new(AtomicUsize::new(0)),
+    };
+    let runner = Runner::new(data.clone(), remote.clone());
+    runner.cycle(true).await;
+    let saved = Config::load_or_init(&data, "pc").unwrap();
+    assert_eq!(saved.pairs[0].remote_path, ["My Drive", "Work", "Reels"]);
+
+    // Moved and renamed on Drive: still mirrored (by ID), path and name follow.
+    fake.move_item(&reels, &archive, "Reels 2025");
+    remote.pending.store(1, Ordering::SeqCst);
+    runner.cycle(false).await;
+    let saved = Config::load_or_init(&data, "pc").unwrap();
+    assert_eq!(saved.pairs[0].remote_path, ["My Drive", "Archive", "Reels 2025"]);
+    assert_eq!(saved.pairs[0].remote_name, "Reels 2025");
     assert_eq!(runner.status()["p1"].state, "idle");
 }

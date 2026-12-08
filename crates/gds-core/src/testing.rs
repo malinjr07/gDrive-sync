@@ -320,6 +320,17 @@ impl FakeRemote {
         self.inner.lock().unwrap().files.get_mut(ROOT).unwrap().trashed = true;
     }
 
+    /// Moves and renames an item, as a person on the Drive website would.
+    pub fn move_item(&self, id: &str, new_parent: &str, new_name: &str) {
+        let mut g = self.inner.lock().unwrap();
+        let t = Self::tick(&mut g);
+        if let Some(f) = g.files.get_mut(id) {
+            f.parents = vec![new_parent.to_string()];
+            f.name = new_name.to_string();
+            f.modified_ms = t;
+        }
+    }
+
     /// Restores the root folder from the trash.
     pub fn untrash_root(&self) {
         self.inner.lock().unwrap().files.get_mut(ROOT).unwrap().trashed = false;

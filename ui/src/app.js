@@ -391,8 +391,14 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
           el(
             "div",
             { class: "pair-head" },
-            el("div", {}, el("div", { class: "pair-name" }, p.remote_name, el("span", { class: "muted", text: shared })), el("div", { class: "pair-path", text: p.local_path })),
+            el("div", {}, el("div", { class: "pair-name" }, p.remote_name, el("span", { class: "muted", text: shared }))),
             el("span", { class: `badge ${st.state || "idle"}`, text: STATE_LABELS[st.state] || st.state || "Up to date" }),
+          ),
+          el(
+            "div",
+            { class: "pair-where" },
+            el("div", { class: "where-row", "data-where": "drive" }, el("span", { class: "where-label", text: "Google Drive" }), el("span", { class: "where-path drive-path", title: drivePath(p), text: drivePath(p) })),
+            el("div", { class: "where-row", "data-where": "local" }, el("span", { class: "where-label", text: "This computer" }), el("span", { class: "where-path pair-path", title: p.local_path, text: p.local_path })),
           ),
           el("div", { class: "pair-summary", text: parts.join(" · ") }),
           st.state === "syncing" && st.progress ? progressBlock(st.progress) : null,
@@ -403,6 +409,8 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
             { class: "pair-actions" },
             el("button", { class: "btn small", "data-action": "open", onclick: () => run(() => api.openPath(p.local_path)) }, "Open folder"),
             el("button", { class: "btn small", "data-action": "toggle", onclick: () => run(() => api.togglePair(p.id)) }, p.enabled ? "Pause" : "Resume"),
+            el("button", { class: "btn small", "data-action": "change-local", onclick: () => changeLocal(p) }, "Change local folder"),
+            el("button", { class: "btn small", "data-action": "change-drive", onclick: () => changeDrive(p) }, "Change Drive folder"),
             el(
               "button",
               {
@@ -458,6 +466,23 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
         ),
       ),
     );
+  }
+
+  function drivePath(p) {
+    const parts = Array.isArray(p.remote_path) && p.remote_path.length ? p.remote_path : [p.remote_name];
+    return parts.join(" › ");
+  }
+
+  // Pick a different folder on this computer for an existing pair (PAIR-012).
+  async function changeLocal(p) {
+    if (!api.confirm(`Mirror "${p.remote_name}" to a different folder on this computer?\n\nThe current folder (${p.local_path}) stays as it is. The folder you pick is merged with Drive: files missing on either side are copied, nothing is deleted.`)) return;
+    await locateLocal(p);
+  }
+
+  // Pick a different Drive folder for an existing pair (PAIR-012).
+  function changeDrive(p) {
+    if (!api.confirm(`Mirror ${p.local_path} to a different Google Drive folder?\n\nThe current Drive folder (${drivePath(p)}) stays as it is. The folder you pick is merged with this computer's folder: files missing on either side are copied, nothing is deleted.`)) return;
+    openAdd(p, "change");
   }
 
   async function locateLocal(p) {
@@ -640,8 +665,8 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   }
 
   // ----- add-folder flow -----
-  function openAdd(relocate = null) {
-    Object.assign(add, { source: "all", stack: [], chosen: null, step: 1, relocate: relocate && relocate.id ? relocate : null });
+  function openAdd(relocate = null, mode = "locate") {
+    Object.assign(add, { source: "all", stack: [], chosen: null, step: 1, relocate: relocate && relocate.id ? relocate : null, mode });
     addError.textContent = "";
     localPath.value = "";
     searchInput.value = "";
@@ -668,7 +693,9 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     addBack.hidden = add.step !== 2;
     const t = target();
     addTitle.textContent = add.relocate
-      ? `Locate the Drive folder for “${add.relocate.remote_name}”`
+      ? add.mode === "change"
+        ? `Choose a new Drive folder for ${add.relocate.local_path}`
+        : `Locate the Drive folder for “${add.relocate.remote_name}”`
       : add.step === 1
         ? "Choose a Google Drive folder"
         : `Mirror “${t ? t.name : ""}” to this computer`;

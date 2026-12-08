@@ -365,6 +365,34 @@ async fn sync_036_drive_names_this_computer_cannot_store_are_skipped_quietly() {
     assert!(!e.events().iter().any(|ev| ev.action == Action::Error));
 }
 
+/// PAIR-012: after a pair is pointed at another local folder, old sync state (even
+/// one a still-running sync wrote back) is not used, so nothing reads as deleted.
+#[tokio::test]
+async fn pair_012_state_from_another_local_folder_is_not_used() {
+    let r = FakeRemote::new();
+    let mut e = Env::new(&r, "pc");
+    e.write("a.txt", "a", base(&r) - HOUR);
+    e.write("dir/c.txt", "c", base(&r) - HOUR);
+    e.sync().await;
+    assert!(r.find("a.txt").is_some());
+
+    // Same pair, new local folder that only has b.txt; the old state file is still there.
+    let new_root = e.dir.path().join("elsewhere");
+    fs::create_dir_all(&new_root).unwrap();
+    e.pair.local_path = new_root;
+    e.write("b.txt", "b", base(&r) - HOUR);
+    let res = e.sync().await;
+    assert_eq!(res.trashed_remote, 0, "nothing may be trashed on Drive");
+    assert!(r.find("a.txt").is_some() && r.find("dir/c.txt").is_some());
+    assert_eq!(
+        e.read("a.txt").as_deref(),
+        Some("a"),
+        "merged into the new folder"
+    );
+    assert_eq!(e.read("dir/c.txt").as_deref(), Some("c"));
+    assert!(r.find("b.txt").is_some());
+}
+
 #[tokio::test]
 async fn sync_022_file_vs_folder_mismatch_is_skipped_not_deleted() {
     let r = FakeRemote::new();

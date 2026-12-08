@@ -383,3 +383,38 @@ async fn pair_011_locate_drive_folder() {
     assert_eq!(p.local_path, dir.path().join("a"), "local folder unchanged");
     assert!(p.missing.is_none());
 }
+
+/// PAIR-012: an active pair can be pointed at another local or Drive folder.
+#[tokio::test]
+async fn pair_012_change_destinations_of_an_active_pair() {
+    let (dir, mut cfg) = setup();
+    let r = FakeRemote::new();
+    let data = dir.path().join("data");
+    let target = r.add_folder(ROOT, "Target");
+    add_pair(&r, &mut cfg, &data, ROOT, &dir.path().join("a"), Os::current())
+        .await
+        .unwrap();
+    let id = cfg.pairs[0].id.clone();
+    assert!(cfg.pairs[0].missing.is_none());
+
+    std::fs::create_dir_all(dir.path().join("new-local")).unwrap();
+    relocate_local(&mut cfg, &data, &id, &dir.path().join("new-local"), Os::current()).unwrap();
+    assert_eq!(cfg.pairs[0].local_path, dir.path().join("new-local"));
+    assert_eq!(cfg.pairs[0].remote_id, ROOT, "Drive side unchanged");
+
+    cfg.pairs[0].remote_path = vec!["My Drive".into()];
+    relocate_drive(&r, &mut cfg, &data, &id, &target, Os::current())
+        .await
+        .unwrap();
+    assert_eq!(cfg.pairs[0].remote_id, target);
+    assert_eq!(cfg.pairs[0].remote_name, "Target");
+    assert!(
+        cfg.pairs[0].remote_path.is_empty(),
+        "old path cleared until refreshed"
+    );
+    assert_eq!(
+        cfg.pairs[0].local_path,
+        dir.path().join("new-local"),
+        "local side unchanged"
+    );
+}

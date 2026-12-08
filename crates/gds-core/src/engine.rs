@@ -601,10 +601,17 @@ impl<R: Remote> Syncer<R> {
     pub async fn sync_pair(&self, pair: &PairConfig) -> Result<SyncResult, SyncError> {
         let state_path = PairState::path_for(&self.state_dir, &pair.id);
         let mut st = PairState::load(&state_path)?;
-        if !st.root_id.is_empty() && st.root_id != pair.remote_id {
+        // State from another Drive folder or another local folder (the pair was
+        // pointed elsewhere, possibly while a run was still saving) must not be used:
+        // its entries would read as deletions (PAIR-012).
+        let here = pair.local_path.to_string_lossy().into_owned();
+        if (!st.root_id.is_empty() && st.root_id != pair.remote_id)
+            || st.local_root.as_deref().is_some_and(|r| r != here)
+        {
             st = PairState::default();
         }
         st.root_id.clone_from(&pair.remote_id);
+        st.local_root = Some(here);
 
         let root = match self.remote.get_file(&pair.remote_id).await {
             Ok(f) => f,
