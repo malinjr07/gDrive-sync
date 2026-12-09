@@ -104,8 +104,10 @@ label.check { display: flex; gap: 8px; align-items: center; margin: 12px 0; }
 .status-head { margin-bottom: 8px; }
 .status-line { display: flex; gap: 16px; align-items: center; margin-bottom: 14px; }
 .status-ico .ico { width: 32px; height: 32px; }
-.status-line.sync .status-ico { color: #d93025; }
-.status-line.check .status-ico { color: var(--ok); }
+/* The loop icon: blue when idle, green while syncing, red when conflicts wait (UI-021). */
+.status-line.idle .status-ico { color: #1a73e8; }
+.status-line.syncing .status-ico { color: #188038; }
+.status-line.conflict .status-ico { color: #d93025; }
 .status-line.pause .status-ico { color: var(--muted); }
 .spin .ico { animation: spin 1.6s linear infinite; }
 @keyframes spin { to { transform: rotate(-360deg); } }

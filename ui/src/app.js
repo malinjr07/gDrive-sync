@@ -49,6 +49,11 @@ function el(tag, attrs = {}, ...kids) {
   return e;
 }
 
+/** Like `target.replaceChildren(...)`, but skips null/undefined/false, which the DOM would print as "null". */
+export function fill(target, ...kids) {
+  target.replaceChildren(...kids.flat().filter((k) => k !== null && k !== undefined && k !== false));
+}
+
 const message = (err) => (err && err.message) || String(err);
 
 function ago(ms) {
@@ -544,7 +549,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     ),
   );
 
-  root.replaceChildren(header, el("main", {}, signin, appBox), addDialog, choiceDialog);
+  fill(root, header, el("main", {}, signin, appBox), addDialog, choiceDialog);
 
   // ---------- behaviour ----------
   async function run(fn) {
@@ -596,11 +601,10 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   function renderPairs() {
     const text = q();
     if (!state.pairs.length) {
-      pairsBox.replaceChildren(el("div", { class: "card muted", text: "No folders yet. Click Add folder to mirror a Google Drive folder to this computer." }));
+      fill(pairsBox, el("div", { class: "card muted", text: "No folders yet. Click Add folder to mirror a Google Drive folder to this computer." }));
       return;
     }
-    pairsBox.replaceChildren(
-      ...state.pairs.filter((p) => !text || `${p.remote_name} ${p.local_path} ${(p.remote_path || []).join(" ")}`.toLowerCase().includes(text)).map((p) => {
+    fill(pairsBox, ...state.pairs.filter((p) => !text || `${p.remote_name} ${p.local_path} ${(p.remote_path || []).join(" ")}`.toLowerCase().includes(text)).map((p) => {
         const st = p.status || {};
         const last = st.last || {};
         const parts = [];
@@ -734,14 +738,13 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   function choose({ title, body, choices, onChoose }) {
     return new Promise((resolve) => {
       choiceTitle.textContent = title;
-      choiceBody.replaceChildren(...body);
+      fill(choiceBody, ...body);
       choiceError.textContent = "";
       const close = (v) => {
         choiceDialog.hidden = true;
         resolve(v);
       };
-      choiceButtons.replaceChildren(
-        el("button", { class: "btn text", "data-choice": "cancel", onclick: () => close(null) }, "Cancel"),
+      fill(choiceButtons, el("button", { class: "btn text", "data-choice": "cancel", onclick: () => close(null) }, "Cancel"),
         ...choices.map((c) =>
           el(
             "button",
@@ -820,27 +823,26 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     }
     ownIntro.textContent = `Google transfers ownership one file at a time: giving away a folder doesn't give away what's inside it. GD Sync handles every item for you, ${own.batch} at a time with a ${own.wait_min}-minute wait in between, so Google's sharing limits aren't hit. Change this in Settings.`;
     if (!own.jobs.length) {
-      jobsBox.replaceChildren(el("p", { class: "muted", text: "No transfers yet." }));
+      fill(jobsBox, el("p", { class: "muted", text: "No transfers yet." }));
       return;
     }
-    jobsBox.replaceChildren(...own.jobs.map(jobCard));
+    fill(jobsBox, ...own.jobs.map(jobCard));
   }
 
   async function refreshIncoming() {
-    incomingBox.replaceChildren(el("p", { class: "muted", text: "Checking…" }));
+    fill(incomingBox, el("p", { class: "muted", text: "Checking…" }));
     let list;
     try {
       list = await api.listIncoming();
     } catch (e) {
-      incomingBox.replaceChildren(el("p", { class: "pair-err", role: "alert", text: message(e) }));
+      fill(incomingBox, el("p", { class: "pair-err", role: "alert", text: message(e) }));
       return;
     }
     if (!list.length) {
-      incomingBox.replaceChildren(el("p", { class: "muted", text: "Nothing is waiting for you." }));
+      fill(incomingBox, el("p", { class: "muted", text: "Nothing is waiting for you." }));
       return;
     }
-    incomingBox.replaceChildren(
-      ...list.map((o) =>
+    fill(incomingBox, ...list.map((o) =>
         el(
           "div",
           { class: "offer", "data-offer": o.id },
@@ -936,7 +938,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     const letter = (state.email || "?").trim()[0] || "?";
     avatarBtn.textContent = letter.toUpperCase();
     root.querySelector("#menu-avatar").textContent = letter.toUpperCase();
-    pauseBtn.replaceChildren(icon(state.paused ? "play" : "pause"));
+    fill(pauseBtn, icon(state.paused ? "play" : "pause"));
     const label = state.paused ? "Resume syncing" : "Pause syncing";
     pauseBtn.setAttribute("aria-label", label);
     pauseBtn.title = label;
@@ -1011,24 +1013,30 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     const n = (x) => Number(x || 0).toLocaleString();
     let title;
     let sub;
-    let ico;
+    // The loop icon's colour (UI-021): blue when idle, green while syncing,
+    // red while conflicts wait to be resolved.
+    let tone = "idle";
+    const conflicts = Number(state.conflicts || 0);
     if (state.paused) {
-      [title, sub, ico] = ["Paused", "Syncing is paused. Click the play button at the top to resume.", "pause"];
+      [title, sub, tone] = ["Paused", "Syncing is paused. Click the play button at the top to resume.", "pause"];
     } else if (o.syncing) {
       const eta = etaText(o.bytesLeft, rate(o));
       title = "Syncing…";
-      ico = "sync";
+      tone = "syncing";
       sub = o.left ? `${n(o.left)} file${o.left === 1 ? "" : "s"}${eta ? `, ${eta}` : ""}` : o.stageText || "Checking for changes…";
     } else {
       const last = Math.max(0, ...(state.pairs || []).map((p) => p.status?.last_sync_ms || 0));
       title = state.pairs?.length ? "Up to date" : "Nothing to sync yet";
-      ico = "check";
       sub = state.pairs?.length ? (last ? `Last synced ${ago(last)}` : "Waiting for the first sync") : "Add a Google Drive folder to start.";
     }
+    if (conflicts && !state.paused) {
+      sub = `${sub} · ${conflicts} conflict${conflicts === 1 ? "" : "s"} to resolve`;
+    }
+    const color = state.paused ? "pause" : conflicts ? "conflict" : tone;
     const head = el(
       "div",
-      { class: `status-line ${ico}` },
-      el("span", { class: `status-ico${ico === "sync" ? " spin" : ""}` }, icon(ico)),
+      { class: `status-line ${color}`, "data-tone": color },
+      el("span", { class: `status-ico${tone === "syncing" ? " spin" : ""}` }, icon(state.paused ? "pause" : "sync")),
       el("div", {}, el("div", { class: "status-title", text: title }), el("div", { class: "status-sub", text: sub })),
     );
     const errs = o.errors.length;
@@ -1040,7 +1048,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
           el("span", { class: "banner-link", text: "View" }),
         )
       : null;
-    target.replaceChildren(head, banner);
+    fill(target, head, banner);
   }
 
   function fileSub(f) {
@@ -1060,8 +1068,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     const o = overall();
     statusBlock(o, homeStatus);
     const top = o.files.slice(0, 3);
-    homeFiles.replaceChildren(
-      ...top.map((f) =>
+    fill(homeFiles, ...top.map((f) =>
         el("li", { class: "home-file", "data-xfer": f.path }, nameCell(f), ring(f.total ? (f.done / f.total) * 100 : 0, f.upload)),
       ),
     );
@@ -1075,13 +1082,11 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     if (state.conflicts) items.push({ text: `${state.conflicts} conflict${state.conflicts === 1 ? "" : "s"} to review`, act: "Review", go: "conflicts" });
     for (const e of o.errors.filter((x) => !x.pair.missing)) items.push({ text: e.text, act: "View", go: "folders" });
     if (!items.length) {
-      homeAttention.replaceChildren(
-        el("div", { class: "caught-up" }, el("div", {}, el("h3", { text: "You're all caught up!" }), el("p", { class: "muted", text: "Things that need your attention will show up here." })), el("span", { class: "caught-up-art", "aria-hidden": "true" }, icon("check"))),
+      fill(homeAttention, el("div", { class: "caught-up" }, el("div", {}, el("h3", { text: "You're all caught up!" }), el("p", { class: "muted", text: "Things that need your attention will show up here." })), el("span", { class: "caught-up-art", "aria-hidden": "true" }, icon("check"))),
       );
       return;
     }
-    homeAttention.replaceChildren(
-      el("h3", { text: "Needs your attention" }),
+    fill(homeAttention, el("h3", { text: "Needs your attention" }),
       el("ul", { class: "attention-list" }, ...items.map((it) => el("li", {}, el("span", { text: it.text }), el("button", { class: "btn text", onclick: () => showTab(it.go) }, it.act)))),
     );
   }
@@ -1096,8 +1101,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     sa.page = Math.min(sa.page, pages - 1);
     const from = sa.page * sa.size;
     const shown = rows.slice(from, from + sa.size);
-    saBody.replaceChildren(
-      ...shown.map((f) =>
+    fill(saBody, ...shown.map((f) =>
         el(
           "tr",
           { "data-xfer": f.path, class: f.waiting ? "waiting" : "" },
@@ -1131,17 +1135,16 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     try {
       list = await api.getConflicts();
     } catch (e) {
-      conflictsBox.replaceChildren(el("p", { class: "pair-err", role: "alert", text: message(e) }));
+      fill(conflictsBox, el("p", { class: "pair-err", role: "alert", text: message(e) }));
       return;
     }
     $keepAll().disabled = list.length === 0;
     if (!list.length) {
-      conflictsBox.replaceChildren(el("div", { class: "card center muted", text: "No conflicts to review. When the same file changes on two computers, it shows up here." }));
+      fill(conflictsBox, el("div", { class: "card center muted", text: "No conflicts to review. When the same file changes on two computers, it shows up here." }));
       return;
     }
     const shown = list.slice(0, MAX_CONFLICT_ROWS);
-    conflictsBox.replaceChildren(
-      ...shown.map(conflictCard),
+    fill(conflictsBox, ...shown.map(conflictCard),
       list.length > shown.length ? el("p", { class: "muted", text: `Showing ${shown.length} of ${list.length}. Resolve these to see the rest.` }) : null,
     );
   }
@@ -1266,8 +1269,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   }
 
   function renderDevices() {
-    devicesBody.replaceChildren(
-      ...state.devices.map((d) => el("tr", {}, el("td", { text: d.this ? `${d.name} (this computer)` : d.name }), el("td", { text: String(d.files) }), el("td", { text: ago(d.last_sync_ms) }))),
+    fill(devicesBody, ...state.devices.map((d) => el("tr", {}, el("td", { text: d.this ? `${d.name} (this computer)` : d.name }), el("td", { text: String(d.files) }), el("td", { text: ago(d.last_sync_ms) }))),
     );
   }
 
@@ -1318,8 +1320,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     pageInfo.textContent = `${from}–${to} of ${act.total} · page ${act.page + 1} of ${pages}`;
     prevBtn.disabled = act.page === 0;
     nextBtn.disabled = act.page >= pages - 1;
-    eventsBody.replaceChildren(
-      ...evs.map((e) =>
+    fill(eventsBody, ...evs.map((e) =>
         el(
           "tr",
           { class: `act-${e.action}` },
@@ -1468,7 +1469,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   function renderLocation() {
     if (add.source !== "all" || add.stack.length === 0) {
       const label = add.source === "search" ? "Search results" : add.source === "starred" ? "Starred" : add.source === "suggested" ? "Suggested" : "All locations";
-      locationChip.replaceChildren(icon("folder"), el("span", { text: label }));
+      fill(locationChip, icon("folder"), el("span", { text: label }));
       return;
     }
     const kids = [];
@@ -1491,7 +1492,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
         );
       }
     });
-    locationChip.replaceChildren(icon(add.stack.length > 1 ? "folder" : "places"), ...kids);
+    fill(locationChip, icon(add.stack.length > 1 ? "folder" : "places"), ...kids);
   }
 
   async function setSource(src) {
@@ -1520,16 +1521,16 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     renderLocation();
     const cur = add.stack[add.stack.length - 1];
     if (add.source === "all" && cur && cur.id === null) {
-      remoteList.replaceChildren(...PLACES.map(placeItem));
+      fill(remoteList, ...PLACES.map(placeItem));
       return;
     }
     const query = add.source === "suggested" ? "recent" : add.source === "starred" ? "starred" : cur.id;
-    remoteList.replaceChildren(el("li", { class: "empty", text: "Loading…" }));
+    fill(remoteList, el("li", { class: "empty", text: "Loading…" }));
     let folders;
     try {
       folders = await api.listDriveFolders(query);
     } catch (e) {
-      remoteList.replaceChildren(el("li", { class: "empty", text: message(e) }));
+      fill(remoteList, el("li", { class: "empty", text: message(e) }));
       return;
     }
     showFolders(folders, cur && cur.id === "computers" ? "computer" : cur && cur.id === "drives" ? "drives" : "folder");
@@ -1540,7 +1541,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
       drives: "You are not a member of any shared drive.",
       computer: "No computers are backed up to this Google account.",
     }[kind] || "No folders here.";
-    remoteList.replaceChildren(...(folders.length ? folders.map((f) => folderItem(f, kind)) : [el("li", { class: "empty", text: empty })]));
+    fill(remoteList, ...(folders.length ? folders.map((f) => folderItem(f, kind)) : [el("li", { class: "empty", text: empty })]));
   }
 
   function placeItem(p) {
@@ -1645,11 +1646,11 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     add.source = "search";
     for (const b of sourceButtons) b.setAttribute("aria-pressed", "false");
     renderLocation();
-    remoteList.replaceChildren(el("li", { class: "empty", text: "Searching…" }));
+    fill(remoteList, el("li", { class: "empty", text: "Searching…" }));
     try {
       showFolders(await api.searchDriveFolders(text), "folder");
     } catch (e) {
-      remoteList.replaceChildren(el("li", { class: "empty", text: message(e) }));
+      fill(remoteList, el("li", { class: "empty", text: message(e) }));
     }
   }
 

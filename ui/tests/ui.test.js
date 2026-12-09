@@ -899,3 +899,49 @@ describe("UI-020 Google Drive-style layout", () => {
     expect(visible("#add-dialog")).toBe(true);
   });
 });
+
+describe("UI-021 Home status icon and no stray 'null'", () => {
+  const listing = { stage: "listing", done: 2043, total: 2044, bytes_done: 0, bytes_total: 0, active: 0, files: [], queued: [] };
+  const syncing = (over = {}) => pair({ status: { state: "syncing", last: {}, last_sync_ms: null, last_error: null, progress: listing }, ...over });
+  const upToDate = () => pair({ status: { state: "idle", last: {}, last_sync_ms: 1_796_472_000_000, last_error: null } });
+  const tone = () => $("#tab-home .status-line").dataset.tone;
+
+  it("never prints 'null' in the status card or the conflicts list", async () => {
+    const api = fakeApi(() => baseState({ pairs: [syncing()] }));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect($("#tab-home .status-sub").textContent).toContain("2,043 of 2,044 folders");
+    expect($("#tab-home").textContent).not.toContain("null");
+    await click("[data-tab='conflicts']");
+    expect($("#tab-conflicts").textContent).not.toContain("null");
+  });
+
+  it("is blue when idle, green while syncing, red while conflicts wait", async () => {
+    let s = baseState({ pairs: [upToDate()] });
+    const api = fakeApi(() => s);
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect(tone()).toBe("idle");
+    expect($("#tab-home .status-ico.spin")).toBeNull();
+
+    s = baseState({ pairs: [syncing()] });
+    await app.refresh();
+    expect(tone()).toBe("syncing");
+    expect($("#tab-home .status-ico.spin")).not.toBeNull();
+
+    s = baseState({ conflicts: 3, pairs: [syncing()] });
+    await app.refresh();
+    expect(tone()).toBe("conflict");
+    expect($("#tab-home .status-ico.spin")).not.toBeNull(); // still turning while it syncs
+    expect($("#tab-home .status-sub").textContent).toContain("3 conflicts to resolve");
+
+    s = baseState({ conflicts: 1, pairs: [upToDate()] });
+    await app.refresh();
+    expect(tone()).toBe("conflict");
+    expect($("#tab-home .status-sub").textContent).toContain("1 conflict to resolve");
+
+    s = baseState({ conflicts: 1, paused: true, pairs: [upToDate()] });
+    await app.refresh();
+    expect(tone()).toBe("pause");
+  });
+});
