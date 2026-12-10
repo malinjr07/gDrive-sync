@@ -58,10 +58,23 @@ jobs:
       - name: Install Node dependencies
         run: npm ci
 
+      - name: Verify embedded OAuth client secrets
+        shell: bash
+        env:
+          CLIENT_ID: ${{ secrets.GDS_EMBEDDED_CLIENT_ID || secrets.GOOGLE_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.GDS_EMBEDDED_CLIENT_SECRET || secrets.GOOGLE_CLIENT_SECRET }}
+        run: |
+          if [ -z "$CLIENT_ID" ] || [ -z "$CLIENT_SECRET" ]; then
+            echo "::error::Missing OAuth secrets. Set GDS_EMBEDDED_CLIENT_ID and GDS_EMBEDDED_CLIENT_SECRET (or GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET) in repository secrets."
+            exit 1
+          fi
+
       - name: Build Tauri app (${{ matrix.bundles }})
         env:
-          GDS_EMBEDDED_CLIENT_ID: ${{ secrets.GDS_EMBEDDED_CLIENT_ID }}
-          GDS_EMBEDDED_CLIENT_SECRET: ${{ secrets.GDS_EMBEDDED_CLIENT_SECRET }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GDS_EMBEDDED_CLIENT_ID || secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GDS_EMBEDDED_CLIENT_SECRET || secrets.GOOGLE_CLIENT_SECRET }}
+          GDS_EMBEDDED_CLIENT_ID: ${{ secrets.GDS_EMBEDDED_CLIENT_ID || secrets.GOOGLE_CLIENT_ID }}
+          GDS_EMBEDDED_CLIENT_SECRET: ${{ secrets.GDS_EMBEDDED_CLIENT_SECRET || secrets.GOOGLE_CLIENT_SECRET }}
         run: npm run tauri build -- --bundles ${{ matrix.bundles }}
 
       - name: Stage release files

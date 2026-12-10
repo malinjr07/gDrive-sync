@@ -28,23 +28,37 @@ fn read_dotenv(path: &Path) -> Vec<(String, String)> {
 fn main() {
     let dotenv = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(".env");
     println!("cargo:rerun-if-changed={}", dotenv.display());
-    println!("cargo:rerun-if-env-changed=GOOGLE_CLIENT_ID");
-    println!("cargo:rerun-if-env-changed=GOOGLE_CLIENT_SECRET");
+    for key in [
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "GDS_EMBEDDED_CLIENT_ID",
+        "GDS_EMBEDDED_CLIENT_SECRET",
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
     let pairs = read_dotenv(&dotenv);
-    let get = |k: &str| {
+    let get_one = |k: &str| {
         std::env::var(k)
             .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| pairs.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
-            .unwrap_or_default()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                pairs
+                    .iter()
+                    .rev()
+                    .find(|(n, _)| n == k)
+                    .map(|(_, v)| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            })
     };
+    let get_any = |keys: &[&str]| keys.iter().find_map(|k| get_one(k)).unwrap_or_default();
     println!(
         "cargo:rustc-env=GDS_EMBEDDED_CLIENT_ID={}",
-        get("GOOGLE_CLIENT_ID")
+        get_any(&["GOOGLE_CLIENT_ID", "GDS_EMBEDDED_CLIENT_ID"])
     );
     println!(
         "cargo:rustc-env=GDS_EMBEDDED_CLIENT_SECRET={}",
-        get("GOOGLE_CLIENT_SECRET")
+        get_any(&["GOOGLE_CLIENT_SECRET", "GDS_EMBEDDED_CLIENT_SECRET"])
     );
     tauri_build::build();
 }
