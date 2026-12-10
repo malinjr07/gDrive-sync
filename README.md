@@ -22,6 +22,12 @@ JavaScript.
   stops instead of deleting everything on the other side.
 - **Google Docs, Sheets and Slides** appear as small `.gdlink.html` files that open the document.
 
+- **Several Google accounts at once (v0.3.0).** Add up to 10 accounts from the account menu (your
+  picture, top right). Each account syncs its own folders at the same time; if one is signed out,
+  only its folders wait. Disconnect removes an account's sign-in but never touches your files, and
+  its folders resume when you add the account again. Privacy policy and Terms of service are in
+  `PRIVACY.md` and `TERMS.md` (override the menu links with `GDS_PRIVACY_URL` / `GDS_TERMS_URL` in `.env`;
+  they are templates, not legal advice).
 - **Give a whole folder tree to another Google account (v0.2.0).** Google transfers ownership one
   item at a time, so giving away a folder normally leaves everything inside it with you. In the
   **Ownership** tab, pick a folder you own and the new owner's email, then choose *this folder only* or

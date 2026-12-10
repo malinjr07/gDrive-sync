@@ -88,6 +88,12 @@ pub struct DriveUser {
     /// Email address.
     #[serde(default)]
     pub email_address: String,
+    /// Google's stable ID for the account (Drive's permission ID).
+    #[serde(default)]
+    pub permission_id: Option<String>,
+    /// Address of the profile picture, on Google's picture host.
+    #[serde(default)]
+    pub photo_link: Option<String>,
 }
 
 /// Google storage use of the signed-in account (UI-020).
@@ -290,6 +296,8 @@ pub struct DriveClient<T> {
     opts: ClientOptions,
     /// Shared by all clones, so sync and ownership jobs share one budget.
     quota: Arc<QuotaGate>,
+    /// A second budget shared with the other accounts on this computer (ACCT-020).
+    shared_quota: Option<Arc<QuotaGate>>,
 }
 
 impl<T> Clone for DriveClient<T> {
@@ -303,6 +311,7 @@ impl<T> Clone for DriveClient<T> {
             upload_origin: self.upload_origin.clone(),
             opts: self.opts,
             quota: Arc::clone(&self.quota),
+            shared_quota: self.shared_quota.clone(),
         }
     }
 }
@@ -346,8 +355,16 @@ impl<T: TokenProvider> DriveClient<T> {
             upload,
             upload_origin,
             quota: Arc::new(QuotaGate::per_minute(opts.quota_units_per_min)),
+            shared_quota: None,
             opts,
         })
+    }
+
+    /// Also counts every request against `gate`, a budget shared by all accounts.
+    #[must_use]
+    pub fn with_shared_quota(mut self, gate: Arc<QuotaGate>) -> Self {
+        self.shared_quota = Some(gate);
+        self
     }
 
     /// The production client: HTTPS only, Google's API hosts.
@@ -421,6 +438,9 @@ impl<T: TokenProvider> DriveClient<T> {
                 .and_then(|b| b.build().ok())
                 .map_or(50, |r| units_for(r.method(), r.url()));
             self.quota.take(units).await;
+            if let Some(shared) = &self.shared_quota {
+                shared.take(units).await;
+            }
             if !transfer {
                 rb = rb.timeout(self.opts.request_timeout);
             }
@@ -510,7 +530,7 @@ impl<T: TokenProvider> DriveClient<T> {
         }
         let mut u = self.url(&self.api, &["about"])?;
         u.query_pairs_mut()
-            .append_pair("fields", "user(displayName,emailAddress)");
+            .append_pair("fields", "user(displayName,emailAddress,permissionId,photoLink)");
         Ok(self.get_json::<About>(u).await?.user)
     }
 

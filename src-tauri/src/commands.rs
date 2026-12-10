@@ -8,22 +8,19 @@ use std::time::Duration;
 
 use gds_core::clock;
 use gds_core::config::{Config, PairConfig};
-use gds_core::engine::{Action, Event};
 use gds_core::names::Os;
 use gds_core::remote::{Remote, RemoteFile};
-use gds_drive::client::DriveClient;
 use gds_drive::links::parse_folder_link;
-use gds_drive::Auth;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter as _, State};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt as _;
 use tauri_plugin_opener::OpenerExt as _;
 
+use crate::accounts::{AccountHub, AccountRuntime};
 use crate::conflicts::{self, Choice, ConflictStore, FileFacts};
-use crate::ownership::OwnershipManager;
-use crate::runner::{ActivityPage, PairStatus, Runner};
-use crate::service::{self, SettingsInput};
+use crate::runner::{ActivityPage, PairStatus};
+use crate::service::{self, Legal, SettingsInput};
 use gds_core::config::random_id;
 use gds_core::ownership::{valid_email, Direction, Failure, Incoming, Job, OwnershipApi, Scope, Status};
 use gds_drive::client::StorageQuota;
@@ -34,19 +31,22 @@ pub struct AppState {
     pub data_dir: PathBuf,
     /// Settings and pairs (shared with the runner).
     pub cfg: Arc<tokio::sync::Mutex<Config>>,
-    /// Google sign-in.
-    pub auth: Arc<Auth>,
-    /// Drive client.
-    pub drive: DriveClient<Auth>,
-    /// Background sync loop.
-    pub runner: Arc<Runner<DriveClient<Auth>>>,
-    /// Ownership transfers (v0.2.0).
-    pub ownership: Arc<OwnershipManager<DriveClient<Auth>>>,
+    /// The Google accounts of this computer: sign-ins, syncing and transfers (v0.3.0).
+    pub hub: Arc<AccountHub>,
     /// Whether a Google OAuth client was found (`.env`, environment or build).
     pub has_client: bool,
 }
 
 type CmdResult<T> = Result<T, String>;
+
+/// The runtime of `account`, which must be signed in.
+fn signed_in_account(state: &AppState, account: &str) -> CmdResult<Arc<AccountRuntime>> {
+    let rt = state.hub.get(account)?;
+    if !rt.auth.signed_in() {
+        return Err("This Google account is signed out. Add it again from the account menu.".into());
+    }
+    Ok(rt)
+}
 
 /// This device, for the UI.
 #[derive(Serialize)]
@@ -92,6 +92,8 @@ pub struct StateView {
     has_client: bool,
     signed_in: bool,
     email: Option<String>,
+    /// The Google accounts on this computer.
+    accounts: Vec<AccountSummary>,
     device: DeviceView,
     settings: SettingsView,
     pairs: Vec<PairView>,
@@ -102,13 +104,29 @@ pub struct StateView {
     paused: bool,
 }
 
+/// One Google account of this computer, for the account menu and the folder cards.
+#[derive(Serialize)]
+pub struct AccountSummary {
+    id: String,
+    email: String,
+    name: String,
+    signed_in: bool,
+    /// Disconnected from the account menu; its folders wait.
+    disconnected: bool,
+    /// Folders mirrored for this account.
+    folders: usize,
+}
+
 /// The account menu (UI-020).
 #[derive(Serialize)]
 pub struct AccountView {
+    id: String,
     name: String,
     email: String,
     device: String,
     storage: Option<StorageQuota>,
+    /// Profile picture as a `data:` URL, fetched by Rust from Google's picture host.
+    photo: Option<String>,
 }
 
 /// A Drive folder in the picker.
@@ -144,7 +162,7 @@ async fn save(state: &AppState, cfg: &Config) -> CmdResult<()> {
 #[tauri::command]
 pub async fn get_state(app: AppHandle, state: State<'_, AppState>) -> CmdResult<StateView> {
     let cfg = state.cfg.lock().await.clone();
-    let status = state.runner.status();
+    let status = state.hub.status();
     let mut devs: BTreeMap<String, DeviceRow> = BTreeMap::new();
     let mut pairs = Vec::with_capacity(cfg.pairs.len());
     for p in &cfg.pairs {
@@ -177,11 +195,28 @@ pub async fn get_state(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
         .this = true;
     let mut devices: Vec<DeviceRow> = devs.into_values().collect();
     devices.sort_by_key(|d| (!d.this, std::cmp::Reverse(d.last_sync_ms)));
+    let accounts: Vec<AccountSummary> = cfg
+        .accounts
+        .iter()
+        .map(|a| AccountSummary {
+            id: a.id.clone(),
+            email: a.email.clone(),
+            name: a.name.clone(),
+            signed_in: state.hub.is_signed_in(&a.id),
+            disconnected: a.disconnected,
+            folders: cfg.pairs.iter().filter(|p| p.account_id == a.id).count(),
+        })
+        .collect();
+    let email = accounts
+        .iter()
+        .find(|a| a.signed_in && !a.email.is_empty())
+        .map(|a| a.email.clone());
     Ok(StateView {
         version: env!("CARGO_PKG_VERSION"),
         has_client: state.has_client,
-        signed_in: state.auth.signed_in(),
-        email: state.auth.email(),
+        signed_in: accounts.iter().any(|a| a.signed_in),
+        email,
+        accounts,
         device: DeviceView {
             id: cfg.device_id.clone(),
             name: cfg.device_name.clone(),
@@ -198,19 +233,21 @@ pub async fn get_state(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
         },
         pairs,
         devices,
-        conflicts: state.runner.conflicts().list().len(),
+        conflicts: state.hub.conflicts().list().len(),
         paused: cfg.paused,
     })
 }
 
-/// Opens Google's sign-in page in the system browser (RFC 8252) and waits for it to
-/// finish. The UI moves to the main screens as soon as this returns.
+/// Adds a Google account. Opens Google's sign-in page in the system browser
+/// (RFC 8252) and waits for it to finish. Signing in to an account that is already
+/// on this computer updates it instead of adding a second copy. Returns the
+/// account's ID.
 #[tauri::command]
-pub async fn login(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+pub async fn add_account(app: AppHandle, state: State<'_, AppState>) -> CmdResult<String> {
     if !state.has_client {
         return Err("No Google OAuth client is configured. Put GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in the .env file and restart GD Sync.".into());
     }
-    let pending = state.auth.begin_login().await.map_err(|e| e.to_string())?;
+    let pending = state.hub.begin_login().await?;
     app.opener()
         .open_url(pending.auth_url.clone(), None::<&str>)
         .map_err(|e| e.to_string())?;
@@ -218,42 +255,37 @@ pub async fn login(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> 
         .wait(Duration::from_secs(600))
         .await
         .map_err(|e| e.to_string())?;
-    state.auth.store_new_token(token).map_err(|e| e.to_string())?;
-    if let Ok(me) = state.drive.about().await {
-        let _ = state.auth.set_email(me.email_address);
-    }
-    state.runner.note(Event {
-        time_ms: clock::to_ms(std::time::SystemTime::now()),
-        pair: String::new(),
-        action: Action::Signin,
-        path: String::new(),
-        device: None,
-        detail: Some(format!(
-            "Signed in as {}",
-            state.auth.email().unwrap_or_else(|| "your Google account".into())
-        )),
-        conflict: None,
-    });
-    state.runner.sync_now();
-    state.ownership.resume_after_sign_in();
+    let me = state.hub.who_is(&token).await?;
+    let id = state.hub.add_signed_in(token, &me).await?;
     let _ = app.emit("gds://changed", ());
-    Ok(())
+    Ok(id)
 }
 
-/// Signs out (revokes and deletes the token).
+/// Disconnects one account: revokes and deletes its sign-in. Its folders stay
+/// listed and wait; files are never touched.
 #[tauri::command]
-pub async fn logout(state: State<'_, AppState>) -> CmdResult<()> {
-    state.auth.logout().await.map_err(|e| e.to_string())
+pub async fn disconnect_account(state: State<'_, AppState>, account: String) -> CmdResult<()> {
+    state.hub.disconnect(&account).await
+}
+
+/// Forgets a disconnected account that has no folders left.
+#[tauri::command]
+pub async fn remove_account(state: State<'_, AppState>, account: String) -> CmdResult<()> {
+    state.hub.remove(&account).await
 }
 
 /// Folders for the picker: a place (`root`, `shared`, `starred`, `recent`, `drives`, `computers`) or a folder ID.
 #[tauri::command]
-pub async fn list_drive_folders(state: State<'_, AppState>, parent: String) -> CmdResult<Vec<FolderView>> {
+pub async fn list_drive_folders(
+    state: State<'_, AppState>,
+    account: String,
+    parent: String,
+) -> CmdResult<Vec<FolderView>> {
     const PLACES: [&str; 6] = ["root", "shared", "starred", "recent", "drives", "computers"];
     if !PLACES.contains(&parent.as_str()) && !service::valid_drive_id(&parent) {
         return Err("Invalid folder.".into());
     }
-    let folders = state
+    let folders = signed_in_account(&state, &account)?
         .drive
         .list_folders(&parent)
         .await
@@ -263,12 +295,16 @@ pub async fn list_drive_folders(state: State<'_, AppState>, parent: String) -> C
 
 /// Searches folders by name for the picker's search box.
 #[tauri::command]
-pub async fn search_drive_folders(state: State<'_, AppState>, text: String) -> CmdResult<Vec<FolderView>> {
+pub async fn search_drive_folders(
+    state: State<'_, AppState>,
+    account: String,
+    text: String,
+) -> CmdResult<Vec<FolderView>> {
     let text = text.trim();
     if text.is_empty() || text.chars().count() > 200 {
         return Ok(Vec::new());
     }
-    let folders = state
+    let folders = signed_in_account(&state, &account)?
         .drive
         .search_folders(text)
         .await
@@ -278,9 +314,13 @@ pub async fn search_drive_folders(state: State<'_, AppState>, text: String) -> C
 
 /// Looks up a pasted folder link or ID.
 #[tauri::command]
-pub async fn resolve_drive_folder(state: State<'_, AppState>, query: String) -> CmdResult<FolderView> {
+pub async fn resolve_drive_folder(
+    state: State<'_, AppState>,
+    account: String,
+    query: String,
+) -> CmdResult<FolderView> {
     let id = parse_folder_link(&query).ok_or("Paste a Google Drive folder link or folder ID.")?;
-    let f = state
+    let f = signed_in_account(&state, &account)?
         .drive
         .get_file(&id)
         .await
@@ -308,13 +348,15 @@ pub async fn pick_folder(app: AppHandle) -> CmdResult<Option<String>> {
 #[tauri::command]
 pub async fn add_pair(
     state: State<'_, AppState>,
+    account: String,
     remote_id: String,
     local_path: String,
 ) -> CmdResult<PairConfig> {
+    let rt = signed_in_account(&state, &account)?;
     let mut cfg = state.cfg.lock().await;
     let mut draft = cfg.clone();
-    let pair = service::add_pair(
-        &state.drive,
+    let mut pair = service::add_pair(
+        &rt.drive,
         &mut draft,
         &state.data_dir,
         &remote_id,
@@ -322,14 +364,16 @@ pub async fn add_pair(
         Os::current(),
     )
     .await?;
-    let path = state.drive.folder_path(&pair.remote_id).await.unwrap_or_default();
+    let path = rt.drive.folder_path(&pair.remote_id).await.unwrap_or_default();
+    pair.account_id.clone_from(&account);
     if let Some(p) = draft.pairs.iter_mut().find(|p| p.id == pair.id) {
         p.remote_path = path;
+        p.account_id.clone_from(&account);
     }
     save(&state, &draft).await?;
     *cfg = draft;
     drop(cfg);
-    state.runner.sync_now();
+    state.hub.sync_now();
     Ok(pair)
 }
 
@@ -342,7 +386,7 @@ pub async fn toggle_pair(state: State<'_, AppState>, id: String) -> CmdResult<bo
     save(&state, &draft).await?;
     *cfg = draft;
     drop(cfg);
-    state.runner.sync_now();
+    state.hub.sync_now();
     Ok(on)
 }
 
@@ -372,7 +416,7 @@ pub async fn relocate_local(state: State<'_, AppState>, id: String, local_path: 
     save(&state, &draft).await?;
     *cfg = draft;
     drop(cfg);
-    state.runner.sync_now();
+    state.hub.sync_now();
     Ok(())
 }
 
@@ -381,8 +425,15 @@ pub async fn relocate_local(state: State<'_, AppState>, id: String, local_path: 
 pub async fn relocate_drive(state: State<'_, AppState>, id: String, remote_id: String) -> CmdResult<()> {
     let mut cfg = state.cfg.lock().await;
     let mut draft = cfg.clone();
+    let account = draft
+        .pairs
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.account_id.clone())
+        .ok_or("No such folder pair.")?;
+    let rt = signed_in_account(&state, &account)?;
     service::relocate_drive(
-        &state.drive,
+        &rt.drive,
         &mut draft,
         &state.data_dir,
         &id,
@@ -391,12 +442,12 @@ pub async fn relocate_drive(state: State<'_, AppState>, id: String, remote_id: S
     )
     .await?;
     if let Some(p) = draft.pairs.iter_mut().find(|p| p.id == id) {
-        p.remote_path = state.drive.folder_path(&p.remote_id).await.unwrap_or_default();
+        p.remote_path = rt.drive.folder_path(&p.remote_id).await.unwrap_or_default();
     }
     save(&state, &draft).await?;
     *cfg = draft;
     drop(cfg);
-    state.runner.sync_now();
+    state.hub.sync_now();
     Ok(())
 }
 
@@ -420,7 +471,7 @@ pub struct ConflictView {
 pub async fn get_conflicts(state: State<'_, AppState>) -> CmdResult<Vec<ConflictView>> {
     let cfg = state.cfg.lock().await.clone();
     Ok(state
-        .runner
+        .hub
         .conflicts()
         .list()
         .into_iter()
@@ -463,8 +514,8 @@ fn resolve_one(cfg: &Config, store: &ConflictStore, id: &str, choice: Choice) ->
 #[tauri::command]
 pub async fn resolve_conflict(state: State<'_, AppState>, id: String, choice: Choice) -> CmdResult<()> {
     let cfg = state.cfg.lock().await.clone();
-    resolve_one(&cfg, &state.runner.conflicts(), &id, choice)?;
-    state.runner.sync_now();
+    resolve_one(&cfg, &state.hub.conflicts(), &id, choice)?;
+    state.hub.sync_now();
     Ok(())
 }
 
@@ -472,13 +523,13 @@ pub async fn resolve_conflict(state: State<'_, AppState>, id: String, choice: Ch
 #[tauri::command]
 pub async fn resolve_all_conflicts(state: State<'_, AppState>, choice: Choice) -> CmdResult<usize> {
     let cfg = state.cfg.lock().await.clone();
-    let store = state.runner.conflicts();
+    let store = state.hub.conflicts();
     let failed = store
         .list()
         .iter()
         .filter(|r| resolve_one(&cfg, &store, &r.id, choice).is_err())
         .count();
-    state.runner.sync_now();
+    state.hub.sync_now();
     Ok(failed)
 }
 
@@ -493,7 +544,7 @@ pub async fn reveal_conflict_file(
 ) -> CmdResult<()> {
     let cfg = state.cfg.lock().await.clone();
     let rec = state
-        .runner
+        .hub
         .conflicts()
         .get(&id)
         .ok_or("This conflict was already resolved.")?;
@@ -519,6 +570,7 @@ pub async fn reveal_conflict_file(
 #[derive(Serialize)]
 pub struct JobView {
     id: String,
+    account_id: String,
     direction: Direction,
     scope: Scope,
     root_id: String,
@@ -546,6 +598,7 @@ impl From<Job> for JobView {
             found: j.total,
             failures: j.failures.into_iter().take(20).collect(),
             id: j.id,
+            account_id: j.account_id,
             direction: j.direction,
             scope: j.scope,
             root_id: j.root_id,
@@ -575,8 +628,10 @@ pub struct OwnershipView {
 #[tauri::command]
 pub async fn get_ownership(state: State<'_, AppState>) -> CmdResult<OwnershipView> {
     let cfg = state.cfg.lock().await;
+    let mut jobs: Vec<Job> = state.hub.all().iter().flat_map(|rt| rt.ownership.jobs()).collect();
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.created_ms));
     Ok(OwnershipView {
-        jobs: state.ownership.jobs().into_iter().map(JobView::from).collect(),
+        jobs: jobs.into_iter().map(JobView::from).collect(),
         batch: cfg.ownership_batch,
         wait_min: cfg.ownership_wait_min,
     })
@@ -584,14 +639,16 @@ pub async fn get_ownership(state: State<'_, AppState>) -> CmdResult<OwnershipVie
 
 /// Folders other people offered to this account.
 #[tauri::command]
-pub async fn list_incoming(state: State<'_, AppState>) -> CmdResult<Vec<Incoming>> {
-    state.ownership.api().incoming().await.map_err(|e| e.to_string())
+pub async fn list_incoming(state: State<'_, AppState>, account: String) -> CmdResult<Vec<Incoming>> {
+    let rt = signed_in_account(&state, &account)?;
+    rt.ownership.api().incoming().await.map_err(|e| e.to_string())
 }
 
 /// Starts offering a folder (or the folder and everything inside) to `email`.
 #[tauri::command]
 pub async fn start_transfer(
     state: State<'_, AppState>,
+    account: String,
     folder_id: String,
     email: String,
     scope: Scope,
@@ -603,14 +660,18 @@ pub async fn start_transfer(
     if !service::valid_drive_id(&folder_id) {
         return Err("That is not a valid Google Drive folder.".into());
     }
-    if state
-        .auth
-        .email()
-        .is_some_and(|me| me.eq_ignore_ascii_case(&email))
-    {
-        return Err("That is your own account.".into());
+    let rt = signed_in_account(&state, &account)?;
+    let me = state
+        .cfg
+        .lock()
+        .await
+        .account(&account)
+        .map(|a| a.email.clone())
+        .unwrap_or_default();
+    if me.eq_ignore_ascii_case(&email) {
+        return Err("That is the account the folder already belongs to. Pick another account.".into());
     }
-    let api = state.ownership.api();
+    let api = rt.ownership.api();
     let root = api.item(&folder_id).await.map_err(|e| e.to_string())?;
     if !root.owned_by_me {
         return Err(format!(
@@ -618,7 +679,7 @@ pub async fn start_transfer(
             root.name
         ));
     }
-    if state
+    if rt
         .ownership
         .jobs()
         .iter()
@@ -633,8 +694,9 @@ pub async fn start_transfer(
         &root,
         &email,
         clock::to_ms(std::time::SystemTime::now()),
-    );
-    state.ownership.add(job);
+    )
+    .for_account(&account);
+    rt.ownership.add(job);
     Ok(())
 }
 
@@ -642,6 +704,7 @@ pub async fn start_transfer(
 #[tauri::command]
 pub async fn accept_transfer(
     state: State<'_, AppState>,
+    account: String,
     folder_id: String,
     scope: Scope,
     from: Option<String>,
@@ -649,7 +712,8 @@ pub async fn accept_transfer(
     if !service::valid_drive_id(&folder_id) {
         return Err("That is not a valid Google Drive folder.".into());
     }
-    let root = state
+    let rt = signed_in_account(&state, &account)?;
+    let root = rt
         .ownership
         .api()
         .item(&folder_id)
@@ -658,7 +722,7 @@ pub async fn accept_transfer(
     if root.owned_by_me && scope == Scope::FolderOnly {
         return Err("You already own this folder.".into());
     }
-    if state
+    if rt
         .ownership
         .jobs()
         .iter()
@@ -674,19 +738,21 @@ pub async fn accept_transfer(
         &root,
         &from,
         clock::to_ms(std::time::SystemTime::now()),
-    );
-    state.ownership.add(job);
+    )
+    .for_account(&account);
+    rt.ownership.add(job);
     Ok(())
 }
 
 /// Pause, resume, cancel or remove an ownership job.
 #[tauri::command]
 pub async fn ownership_job_action(state: State<'_, AppState>, id: String, action: String) -> CmdResult<()> {
+    let owner = state.hub.owner_of_job(&id)?;
     match action.as_str() {
-        "pause" => state.ownership.update(&id, Job::pause),
-        "resume" => state.ownership.update(&id, Job::resume),
-        "cancel" => state.ownership.update(&id, Job::cancel),
-        "remove" => state.ownership.remove(&id),
+        "pause" => owner.ownership.update(&id, Job::pause),
+        "resume" => owner.ownership.update(&id, Job::resume),
+        "cancel" => owner.ownership.update(&id, Job::cancel),
+        "remove" => owner.ownership.remove(&id),
         _ => Err("Unknown action.".into()),
     }
 }
@@ -694,7 +760,7 @@ pub async fn ownership_job_action(state: State<'_, AppState>, id: String, action
 /// Syncs every pair now.
 #[tauri::command]
 pub async fn sync_now(state: State<'_, AppState>) -> CmdResult<()> {
-    state.runner.sync_now();
+    state.hub.sync_now();
     Ok(())
 }
 
@@ -727,7 +793,7 @@ pub async fn get_activity(
     offset: Option<usize>,
 ) -> CmdResult<ActivityPage> {
     Ok(state
-        .runner
+        .hub
         .activity_page(offset.unwrap_or(0), limit.clamp(1, 500)))
 }
 
@@ -752,42 +818,87 @@ pub async fn set_paused(state: State<'_, AppState>, paused: bool) -> CmdResult<(
     save(&state, &draft).await?;
     *cfg = draft;
     drop(cfg);
-    state.runner.sync_now();
+    state.hub.sync_now();
     Ok(())
 }
 
-/// Name, email and storage of the signed-in account, for the account menu.
+/// Name, email, picture and storage of one account, for the account menu.
 #[tauri::command]
-pub async fn get_account(state: State<'_, AppState>) -> CmdResult<AccountView> {
+pub async fn get_account(state: State<'_, AppState>, account: String) -> CmdResult<AccountView> {
+    let rt = signed_in_account(&state, &account)?;
     let device = state.cfg.lock().await.device_name.clone();
-    let me = state.drive.about().await.map_err(|e| e.to_string())?;
+    let me = rt.drive.about().await.map_err(|e| e.to_string())?;
+    state.hub.refresh_identity(&account, &me).await;
+    let photo = state.hub.photo(&account, me.photo_link.as_deref()).await;
     Ok(AccountView {
+        id: account,
         name: me.display_name,
         email: me.email_address,
         device,
-        storage: state.drive.storage_quota().await.ok(),
+        storage: rt.drive.storage_quota().await.ok(),
+        photo,
     })
 }
 
-/// Opens Google Drive in the browser: a mirrored folder, or Drive's home.
-/// Only drive.google.com URLs built here are opened.
+/// The email of an account, for opening Drive's web pages as that account.
+async fn email_of(state: &AppState, account: Option<&str>) -> Option<String> {
+    let id = account?;
+    state.cfg.lock().await.account(id).map(|a| a.email.clone())
+}
+
+/// Opens Google Drive in the browser: a mirrored folder, or Drive's home, signed
+/// in as the given account. Only drive.google.com URLs built here are opened.
 #[tauri::command]
-pub async fn open_drive(app: AppHandle, folder_id: Option<String>) -> CmdResult<()> {
-    let url = match folder_id.as_deref() {
+pub async fn open_drive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_id: Option<String>,
+    account: Option<String>,
+) -> CmdResult<()> {
+    let base = match folder_id.as_deref() {
         Some(id) if service::valid_drive_id(id) => format!("https://drive.google.com/drive/folders/{id}"),
         Some(_) => return Err("That is not a valid Google Drive folder.".into()),
         None => "https://drive.google.com/drive/my-drive".to_string(),
     };
+    let email = email_of(&state, account.as_deref()).await;
+    let url = service::drive_web_url(&base, email.as_deref());
     app.opener()
         .open_url(url, None::<&str>)
         .map_err(|e| e.to_string())
 }
 
-/// Opens Google's storage page.
+/// Opens Google's storage page as the given account.
 #[tauri::command]
-pub async fn open_storage(app: AppHandle) -> CmdResult<()> {
+pub async fn open_storage(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account: Option<String>,
+) -> CmdResult<()> {
+    let email = email_of(&state, account.as_deref()).await;
+    let url = service::drive_web_url("https://one.google.com/storage", email.as_deref());
     app.opener()
-        .open_url("https://one.google.com/storage", None::<&str>)
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// Opens the privacy policy (`"privacy"`) or the terms of service (`"terms"`) in
+/// the browser. Only `https` addresses are opened (ACCT-017).
+#[tauri::command]
+pub async fn open_legal(app: AppHandle, which: String) -> CmdResult<()> {
+    let kind = match which.as_str() {
+        "privacy" => Legal::Privacy,
+        "terms" => Legal::Terms,
+        _ => return Err("Unknown page.".into()),
+    };
+    let url = service::legal_url(
+        kind,
+        |k| std::env::var(k).ok(),
+        &service::dotenv_candidates(),
+        env!("CARGO_PKG_REPOSITORY"),
+    )
+    .ok_or("This page has no valid web address. Check GDS_PRIVACY_URL / GDS_TERMS_URL and the repository setting.")?;
+    app.opener()
+        .open_url(url, None::<&str>)
         .map_err(|e| e.to_string())
 }
 

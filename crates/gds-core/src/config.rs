@@ -16,6 +16,10 @@ use crate::names::Os;
 pub struct PairConfig {
     /// Random ID.
     pub id: String,
+    /// The Google account this folder belongs to (an [`AccountConfig::id`]). Empty only
+    /// in settings written by 0.2, until the upgrade assigns the first account.
+    #[serde(default)]
+    pub account_id: String,
     /// Drive folder ID.
     pub remote_id: String,
     /// Drive folder name (for display and recovery paths).
@@ -65,6 +69,40 @@ fn yes() -> bool {
     true
 }
 
+/// Most Google accounts that can be added on one computer.
+pub const MAX_ACCOUNTS: usize = 10;
+
+/// One Google account added to this computer. The sign-in itself is not kept here;
+/// it lives in the OS keychain (or a private file) under `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountConfig {
+    /// Random ID made by GD Sync. Folder pairs and ownership jobs refer to it.
+    pub id: String,
+    /// Google's stable ID for the account (Drive's `permissionId`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_id: Option<String>,
+    /// Email address, as last seen.
+    #[serde(default)]
+    pub email: String,
+    /// Display name, as last seen.
+    #[serde(default)]
+    pub name: String,
+    /// Set by Disconnect: the sign-in was removed, the folders stay listed and wait.
+    #[serde(default)]
+    pub disconnected: bool,
+}
+
+/// What Google says about an account that just signed in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountIdentity {
+    /// Google's stable account ID, when Google gave one.
+    pub google_id: Option<String>,
+    /// Email address.
+    pub email: String,
+    /// Display name.
+    pub name: String,
+}
+
 /// Everything the app stores in `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
@@ -84,6 +122,9 @@ pub struct Config {
     pub retention_days: u32,
     /// Seconds between checks.
     pub interval_secs: u32,
+    /// Google accounts added on this computer (at most [`MAX_ACCOUNTS`]).
+    #[serde(default)]
+    pub accounts: Vec<AccountConfig>,
     /// Folder pairs.
     #[serde(default)]
     pub pairs: Vec<PairConfig>,
@@ -206,6 +247,7 @@ impl Config {
                     recovery_path: dir.join("Recovery"),
                     retention_days: 30,
                     interval_secs: 30,
+                    accounts: Vec::new(),
                     pairs: Vec::new(),
                     parallel_files: default_parallel_files(),
                     parallel_mb: default_parallel_mb(),
@@ -225,6 +267,99 @@ impl Config {
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| ConfigError::Corrupt(e.to_string()))?;
         write_private_atomic(&Self::path(dir), &bytes)?;
         Ok(())
+    }
+
+    /// The account entry with this ID.
+    #[must_use]
+    pub fn account(&self, id: &str) -> Option<&AccountConfig> {
+        self.accounts.iter().find(|a| a.id == id)
+    }
+
+    /// Finds an account that is already on this computer: Google's stable ID first,
+    /// then the email address (ignoring case) (ACCT-003).
+    #[must_use]
+    pub fn find_account(&self, who: &AccountIdentity) -> Option<&AccountConfig> {
+        if let Some(g) = who.google_id.as_deref().filter(|g| !g.is_empty()) {
+            if let Some(a) = self.accounts.iter().find(|a| a.google_id.as_deref() == Some(g)) {
+                return Some(a);
+            }
+        }
+        let email = who.email.trim();
+        if email.is_empty() {
+            return None;
+        }
+        self.accounts
+            .iter()
+            .find(|a| a.email.eq_ignore_ascii_case(email))
+    }
+
+    /// Records a signed-in account: updates it when it is already here (so it never
+    /// appears twice, and its folders carry on), otherwise adds it. Returns its ID.
+    /// Saves nothing; the caller saves the config.
+    pub fn upsert_account(&mut self, who: &AccountIdentity) -> Result<String, ConfigError> {
+        // A placeholder (folders upgraded from a signed-out 0.2, email unknown) is
+        // taken over by the first account that signs in.
+        let found = self.find_account(who).map(|a| a.id.clone()).or_else(|| {
+            let placeholders: Vec<&AccountConfig> = self
+                .accounts
+                .iter()
+                .filter(|a| a.email.is_empty() && a.google_id.is_none() && a.disconnected)
+                .collect();
+            match placeholders.as_slice() {
+                [only] if !who.email.is_empty() => Some(only.id.clone()),
+                _ => None,
+            }
+        });
+        if let Some(id) = found {
+            if let Some(a) = self.accounts.iter_mut().find(|a| a.id == id) {
+                if who.google_id.is_some() {
+                    a.google_id.clone_from(&who.google_id);
+                }
+                a.email.clone_from(&who.email);
+                a.name.clone_from(&who.name);
+                a.disconnected = false;
+            }
+            return Ok(id);
+        }
+        if self.accounts.len() >= MAX_ACCOUNTS {
+            return Err(invalid(format!(
+                "At most {MAX_ACCOUNTS} Google accounts can be added on one computer. Remove an account you no longer use first (Disconnect it, then Remove)."
+            )));
+        }
+        let id = random_id(6);
+        self.accounts.push(AccountConfig {
+            id: id.clone(),
+            google_id: who.google_id.clone().filter(|g| !g.is_empty()),
+            email: who.email.clone(),
+            name: who.name.clone(),
+            disconnected: false,
+        });
+        Ok(id)
+    }
+
+    /// Forgets an account that was disconnected and has no folders left.
+    /// Saves nothing; the caller saves the config.
+    pub fn remove_account(&mut self, id: &str) -> Result<(), ConfigError> {
+        let a = self.account(id).ok_or_else(|| invalid("No such account."))?;
+        if !a.disconnected {
+            return Err(invalid("Disconnect the account first."));
+        }
+        if self.pairs.iter().any(|p| p.account_id == id) {
+            return Err(invalid("Stop mirroring this account's folders first."));
+        }
+        self.accounts.retain(|a| a.id != id);
+        Ok(())
+    }
+
+    /// Upgrade from 0.2: puts every folder pair that has no account on `account_id`.
+    /// Returns how many pairs were assigned.
+    pub fn assign_unowned_pairs(&mut self, account_id: &str) -> usize {
+        let mut n = 0;
+        for p in self.pairs.iter_mut().filter(|p| p.account_id.is_empty()) {
+            p.account_id = account_id.to_string();
+            n += 1;
+        }
+        n
     }
 
     /// Checks whether a new pair may be added (PAIR-001..005).

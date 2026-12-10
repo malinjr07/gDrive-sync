@@ -36,6 +36,7 @@ fn setup() -> Setup {
 fn pair(local: &Path) -> PairConfig {
     PairConfig {
         id: "p1".into(),
+        account_id: String::new(),
         remote_id: "root".into(),
         remote_name: "Work".into(),
         remote_owner: None,

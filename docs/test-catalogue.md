@@ -321,3 +321,17 @@ after 7 days).
 | PKG-002 | Install from `.msi`/NSIS `.exe` on Windows 10/11 (WebView2 present) | manual |
 | PKG-003 | Upgrading keeps settings, pairs, sign-in and sync state | manual |
 | PKG-004 | Uninstall removes the app; settings and recovery files are kept unless the user deletes them | manual |
+
+### Multiple accounts (0.3.0)
+
+| ID | Test | Level | Where |
+|---|---|---|---|
+| ACC-001 | Accounts get random IDs; at most 10; signing in to a known account (Google ID first, then email) updates it instead of adding one | unit | `gds-core` config tests |
+| ACC-002 | Each folder pair and ownership job records its account; unowned pairs/jobs from 0.2 are assigned to the first account; removing an account keeps its folders | unit | `gds-core` config, ownership tests |
+| ACC-003 | Tokens are stored per account (`google-account:<id>` / `tokens/<id>.json`); the 0.2 single sign-in migrates to the first account offline | unit | `gds-drive` accounts tests |
+| ACC-004 | Per-account 250,000 units/min plus shared 800,000 units/min across accounts | unit | `gds-drive` quota tests |
+| ACC-005 | Profile picture only from googleusercontent.com over https, size-capped, fetched without the token | unit | `gds-drive` accounts tests |
+| ACC-006 | One signed-out account pauses only its own folders and transfers; disconnect revokes and deletes its sign-in; re-adding resumes its folders | integration | `src-tauri/tests/accounts.rs` |
+| ACC-007 | Account menu: picture, other accounts, Add account, Disconnect, legal links; Quit in Settings; no Sync now in the popup; account chips and selectors | ui | ui.test.js (UI-030) |
+| ACC-008 | IPC commands pass the account ID | ui | api.test.js |
+| ACC-009 | End to end with two real accounts, see the checklist | manual | checklist |

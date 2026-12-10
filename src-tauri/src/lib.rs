@@ -1,6 +1,7 @@
 //! GD Sync desktop app: a Tauri 2 shell around the sync engine. It lives in the
 //! system tray; closing the window only hides it.
 
+pub mod accounts;
 pub mod commands;
 pub mod conflicts;
 pub mod ownership;
@@ -11,14 +12,13 @@ mod tray;
 use std::sync::Arc;
 
 use gds_core::config::Config;
-use gds_drive::client::DriveClient;
 use gds_drive::oauth::ClientCreds;
-use gds_drive::token_store::default_store;
-use gds_drive::Auth;
+use gds_drive::token_store::{account_store, legacy_stores};
 use tauri::{Emitter, Manager, WindowEvent};
 
+use crate::accounts::AccountHub;
 use crate::commands::AppState;
-use crate::runner::{host_name, Runner};
+use crate::runner::host_name;
 
 fn init_logging(dir: &std::path::Path) {
     let file = std::fs::OpenOptions::new()
@@ -38,7 +38,20 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = app.path().app_data_dir()?;
     gds_core::fsutil::create_private_dir(&data_dir)?;
     init_logging(&data_dir);
-    let cfg = Config::load_or_init(&data_dir, &host_name())?;
+    let mut cfg = Config::load_or_init(&data_dir, &host_name())?;
+    // Upgrade from 0.2 (one sign-in, no account list): works offline.
+    let make = |id: &str| account_store(&data_dir, id);
+    match gds_drive::accounts::migrate_from_v02(&mut cfg, &data_dir, &legacy_stores(&data_dir), &make) {
+        Ok(Some(id)) => {
+            tracing::info!("moved the single sign-in of 0.2 to account {id}");
+            cfg.save(&data_dir)?;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::error!("could not move the old sign-in to the account list: {e}");
+            cfg = Config::load_or_init(&data_dir, &host_name())?;
+        }
+    }
     let embedded = (
         option_env!("GDS_EMBEDDED_CLIENT_ID").filter(|s| !s.is_empty()),
         option_env!("GDS_EMBEDDED_CLIENT_SECRET").filter(|s| !s.is_empty()),
@@ -55,44 +68,27 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             "no Google OAuth client configured; set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env"
         );
     }
-    let auth = Arc::new(Auth::new(
+    let shared_cfg = Arc::new(tokio::sync::Mutex::new(cfg.clone()));
+    let handle = app.handle().clone();
+    let hub = Arc::new(AccountHub::new(
+        data_dir.clone(),
+        Arc::clone(&shared_cfg),
         ClientCreds {
             client_id: client_id.clone(),
             client_secret,
         },
-        default_store(&data_dir),
+        move || {
+            let _ = handle.emit("gds://changed", ());
+        },
     ));
-    let drive = DriveClient::new(Arc::clone(&auth))?;
-    let cfg = Arc::new(tokio::sync::Mutex::new(cfg));
-    let handle = app.handle().clone();
-    let signed_in_auth = Arc::clone(&auth);
-    let runner = Arc::new(
-        Runner::with_config(data_dir.clone(), drive.clone(), Arc::clone(&cfg))
-            .signed_in(move || signed_in_auth.signed_in())
-            .on_change(move || {
-                let _ = handle.emit("gds://changed", ());
-            }),
-    );
-    let owners = Arc::new(ownership::OwnershipManager::new(
-        &data_dir,
-        drive.clone(),
-        Arc::clone(&cfg),
-    ));
-    let handle = app.handle().clone();
-    owners.set_on_change(move || {
-        let _ = handle.emit("gds://changed", ());
-    });
+    hub.start_all(&cfg);
     app.manage(AppState {
         data_dir,
-        cfg,
-        auth: Arc::clone(&auth),
-        drive,
-        runner: Arc::clone(&runner),
-        ownership: Arc::clone(&owners),
+        cfg: shared_cfg,
+        hub: Arc::clone(&hub),
         has_client: !client_id.is_empty(),
     });
-    tauri::async_runtime::spawn(runner.run_forever());
-    tauri::async_runtime::spawn(owners.run_forever(move || auth.signed_in()));
+    tauri::async_runtime::spawn(async move { hub.refresh_missing_identities().await });
     tray::create(app.handle())?;
     if !std::env::args().any(|a| a == "--minimized") {
         tray::show_main(app.handle());
@@ -122,8 +118,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
-            commands::login,
-            commands::logout,
+            commands::add_account,
+            commands::disconnect_account,
+            commands::remove_account,
+            commands::open_legal,
             commands::list_drive_folders,
             commands::search_drive_folders,
             commands::resolve_drive_folder,

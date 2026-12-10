@@ -202,36 +202,93 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   let settingsLoaded = false;
   let loggingIn = false;
   let timer = null;
+  // Accounts (v0.3.0): the account the menu, folder picker and transfers work as.
+  let activeAccount = null;
+  // The account whose offers the Ownership tab lists.
+  let ownAccount = null;
+  // Profile pictures (data: URLs made by Rust) and the accounts we already asked for.
+  const photos = new Map();
+  const photoTried = new Set();
   // `relocate`: the pair whose missing Drive folder is being located (step 1 only).
-  const add = { source: "all", stack: [], chosen: null, step: 1, relocate: null };
+  const add = { source: "all", stack: [], chosen: null, step: 1, relocate: null, account: null };
+
+  // ---------- accounts ----------
+  const accountList = () => state?.accounts || [];
+  const accountById = (id) => accountList().find((a) => a.id === id) || null;
+  const usableAccounts = () => accountList().filter((a) => a.signed_in);
+  const emailOf = (id) => accountById(id)?.email || "";
+  const manyAccounts = () => accountList().length > 1;
+
+  /** Keeps the working account valid after accounts were added, disconnected or removed. */
+  function ensureAccounts() {
+    const ok = usableAccounts();
+    if (!ok.some((a) => a.id === activeAccount)) activeAccount = ok[0]?.id ?? null;
+    if (!ok.some((a) => a.id === ownAccount)) ownAccount = activeAccount;
+  }
+
+  /** The first letter of the account's email, or "?". */
+  function letterOf(id) {
+    return ((emailOf(id) || state?.email || "?").trim()[0] || "?").toUpperCase();
+  }
+
+  /** Shows the account's Google picture in `target`, or its first letter. */
+  function setAvatar(target, id) {
+    const url = photos.get(id);
+    if (typeof url === "string" && url.startsWith("data:image/")) {
+      target.classList.add("photo");
+      fill(target, el("img", { src: url, alt: "" }));
+    } else {
+      target.classList.remove("photo");
+      target.textContent = letterOf(id);
+    }
+  }
+
+  /** Fetches the picture once per account (Rust downloads it from Google's picture host). */
+  async function loadPhoto(id) {
+    if (!id || photoTried.has(id)) return;
+    photoTried.add(id);
+    try {
+      const a = await api.getAccount(id);
+      if (a && a.photo) photos.set(id, a.photo);
+    } catch {
+      // The letter stays; the picture is only decoration.
+    }
+    renderTopBar();
+  }
+
+  /** Fills an account <select> with the signed-in accounts. */
+  function fillAccountSelect(sel, current) {
+    fill(sel, ...usableAccounts().map((a) => el("option", { value: a.id, text: a.email || a.name || "Google account", selected: a.id === current })));
+    sel.value = current || "";
+  }
 
   // ---------- static layout ----------
   // ---------- top bar (like Google Drive: search, pause, settings, account) ----------
   const account = el("span", { id: "account", class: "muted" });
-  const syncNowBtn = el("button", { id: "sync-now", class: "btn", hidden: true, onclick: () => run(api.syncNow) }, "Sync now");
   const searchInput2 = el("input", { id: "global-search", type: "search", placeholder: "Search in GD Sync", "aria-label": "Search in GD Sync", oninput: () => applySearch() });
   const topSearch = el("div", { class: "top-search", role: "search" }, icon("search"), searchInput2);
   const pauseBtn = el("button", { id: "pause-all", class: "icon-btn", "aria-label": "Pause syncing", title: "Pause syncing", onclick: () => togglePauseAll() }, icon("pause"));
   const gearBtn = el("button", { id: "open-settings", class: "icon-btn", "aria-label": "Settings", title: "Settings", onclick: () => showTab("settings") }, icon("gear"));
   const avatarBtn = el("button", { id: "avatar", class: "avatar", "aria-label": "Google account", "aria-haspopup": "dialog", "aria-expanded": "false", onclick: () => toggleAccountMenu() }, "?");
   const menuHello = el("div", { id: "menu-hello", class: "menu-hello" });
+  const menuAvatar = el("div", { id: "menu-avatar", class: "avatar big", "aria-hidden": "true" });
   const storageText = el("span", { id: "storage-text" });
   const storageBar = el("progress", { id: "storage-bar", max: "100", value: "0", "aria-label": "Google storage used" });
+  const otherAccounts = el("ul", { id: "other-accounts", class: "acct-list", "aria-label": "Other accounts" });
+  const addAccountBtn = el("button", { id: "add-account-btn", class: "btn", onclick: () => login() }, icon("plus"), "Add account");
+  const disconnectBtn = el("button", { id: "disconnect", class: "btn", onclick: () => disconnectActive() }, "Disconnect");
+  const legalLink = (id, which, label) => el("button", { id, class: "link", type: "button", onclick: () => run(() => api.openLegal(which)) }, label);
   const accountMenu = el(
     "div",
     { id: "account-menu", class: "account-menu", role: "group", "aria-label": "Account", hidden: true },
     el("button", { class: "icon-btn menu-close", "aria-label": "Close", onclick: () => toggleAccountMenu(false) }, icon("close")),
-    el("div", { id: "menu-avatar", class: "avatar big", "aria-hidden": "true" }),
+    menuAvatar,
     menuHello,
     account,
-    el("div", { class: "menu-storage" }, el("div", { class: "inline" }, storageText, el("button", { id: "manage-storage", class: "btn text", onclick: () => run(api.openStorage) }, "Manage storage")), storageBar),
-    el(
-      "div",
-      { class: "menu-actions" },
-      syncNowBtn,
-      el("button", { id: "logout", class: "btn", onclick: logout }, "Sign out"),
-      el("button", { id: "quit", class: "btn danger", onclick: quit }, "Quit GD Sync"),
-    ),
+    el("div", { class: "menu-storage" }, el("div", { class: "inline" }, storageText, el("button", { id: "manage-storage", class: "btn text", onclick: () => run(() => api.openStorage(activeAccount)) }, "Manage storage")), storageBar),
+    otherAccounts,
+    el("div", { class: "menu-actions" }, addAccountBtn, disconnectBtn),
+    el("div", { class: "menu-legal" }, legalLink("legal-privacy", "privacy", "Privacy policy"), el("span", { "aria-hidden": "true", text: " · " }), legalLink("legal-terms", "terms", "Terms of service")),
   );
   const topRight = el("div", { class: "top-right" }, pauseBtn, gearBtn, avatarBtn);
   const header = el(
@@ -391,7 +448,10 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     }),
     el("label", { class: "check" }, sAutostart, " Start GD Sync when I log in (it runs in the system tray)"),
     el("div", { class: "inline" }, el("button", { id: "save-settings", class: "btn primary", onclick: saveSettings }, "Save settings"), settingsMsg),
-    el("p", { class: "hint", text: "Sign out and Quit are in the account menu (your picture, top right)." }),
+    el("p", { class: "hint", text: "Add or disconnect Google accounts in the account menu (your picture, top right)." }),
+    el("h3", { text: "GD Sync" }),
+    el("div", { class: "inline" }, el("button", { id: "quit", class: "btn danger", onclick: quit }, "Quit GD Sync")),
+    el("p", { class: "hint", text: "Quitting stops syncing until you start GD Sync again. Closing the window keeps it running in the system tray." }),
   );
 
   // Shown on every tab while a mirrored folder has gone missing (PAIR-009).
@@ -416,6 +476,11 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   // Ownership transfer (v0.2.0, OWN-015).
   const ownIntro = el("p", { id: "own-intro", class: "muted" });
   const incomingBox = el("div", { id: "incoming" });
+  const ownAccountSel = el("select", { id: "own-account", "aria-label": "Receive as", onchange: () => {
+    ownAccount = ownAccountSel.value;
+    void refreshIncoming();
+  } });
+  const ownAccountRow = el("div", { class: "inline", id: "own-account-row", hidden: true }, el("span", { class: "muted", text: "Offers to:" }), ownAccountSel);
   const jobsBox = el("div", { id: "own-jobs" });
   const ownershipTab = el(
     "section",
@@ -433,6 +498,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
       "div",
       { class: "card" },
       el("div", { class: "row-between" }, el("h3", { text: "Offered to you" }), el("button", { id: "own-check", class: "btn small", onclick: () => refreshIncoming() }, "Check again")),
+      ownAccountRow,
       incomingBox,
     ),
     el("h3", { text: "Transfers" }),
@@ -468,7 +534,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
         { class: "quick-links" },
         el("h3", { text: "Quick links" }),
         el("button", { id: "ql-add", class: "chip", onclick: () => openAdd() }, icon("plus"), "Add a folder to sync"),
-        el("button", { id: "ql-drive", class: "chip", onclick: () => run(() => api.openDrive()) }, icon("openNew"), "Open Drive web"),
+        el("button", { id: "ql-drive", class: "chip", onclick: () => run(() => api.openDrive(null, activeAccount)) }, icon("openNew"), "Open Drive web"),
         el("button", { id: "ql-give", class: "chip", onclick: () => showTab("ownership") }, icon("swap"), "Give a folder to someone"),
         el("button", { id: "ql-settings", class: "chip", onclick: () => showTab("settings") }, icon("gear"), "Preferences"),
       ),
@@ -507,9 +573,18 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     icon("search"),
   );
   const remoteList = el("ul", { id: "remote-list", class: "flist", role: "listbox", "aria-label": "Drive folders" });
+  const addAccountSel = el("select", { id: "add-account", "aria-label": "Google account", onchange: () => {
+    add.account = addAccountSel.value;
+    add.chosen = null;
+    add.stack = [];
+    showStep();
+    setSource("all");
+  } });
+  const addAccountRow = el("div", { class: "loc-row", id: "add-account-row", hidden: true }, el("span", { class: "muted", text: "Google account:" }), addAccountSel);
   const stepRemote = el(
     "div",
     { id: "step-remote" },
+    addAccountRow,
     el("div", { class: "loc-row" }, el("span", { class: "muted", text: "Current location:" }), locationChip),
     el("div", { class: "dtabs" }, el("nav", { class: "dtab-list", "aria-label": "Where to look" }, sourceButtons), searchToggle),
     searchBox,
@@ -568,13 +643,13 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
       account.textContent = message(e);
       return;
     }
+    ensureAccounts();
     root.querySelector("#version").textContent = state.version || "";
     signin.hidden = !!state.signed_in;
     appBox.hidden = !state.signed_in;
     noClient.hidden = !!state.has_client;
     if (!loggingIn) loginBtn.disabled = !state.has_client;
-    syncNowBtn.hidden = appBox.hidden;
-    account.textContent = state.signed_in ? `${state.email || "Signed in"} · ${state.device.name}` : "";
+    account.textContent = state.signed_in ? `${emailOf(activeAccount) || state.email || "Signed in"} · ${state.device.name}` : "";
     renderPairs();
     renderAttention();
     renderConflictBadge();
@@ -618,13 +693,15 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
           parts.push("Not synced yet");
         }
         const shared = p.remote_owner && p.remote_owner !== "me" ? ` · shared by ${p.remote_owner}` : "";
+        const acct = accountById(p.account_id);
+        const chip = manyAccounts() && acct ? el("span", { class: `acct-chip${acct.signed_in ? "" : " off"}`, "data-account": acct.id, title: acct.signed_in ? acct.email : `${acct.email} is not signed in`, text: acct.email || "Account" }) : null;
         return el(
           "div",
           { class: "pair", "data-pair": p.id },
           el(
             "div",
             { class: "pair-head" },
-            el("div", {}, el("div", { class: "pair-name" }, p.remote_name, el("span", { class: "muted", text: shared }))),
+            el("div", {}, el("div", { class: "pair-name" }, p.remote_name, el("span", { class: "muted", text: shared }), chip)),
             el("span", { class: `badge ${st.state || "idle"}`, text: STATE_LABELS[st.state] || st.state || "Up to date" }),
           ),
           el(
@@ -790,7 +867,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
         }),
       ],
       choices: SCOPE_CHOICES,
-      onChoose: (scope) => api.startTransfer(folder.id, email.value.trim(), scope),
+      onChoose: (scope) => api.startTransfer(add.account, folder.id, email.value.trim(), scope),
     });
     if (done) {
       await showTab("ownership");
@@ -808,7 +885,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
         }),
       ],
       choices: SCOPE_CHOICES,
-      onChoose: (scope) => api.acceptTransfer(o.id, scope, o.from || null),
+      onChoose: (scope) => api.acceptTransfer(ownAccount, o.id, scope, o.from || null),
     });
     if (done) await refreshOwnership();
   }
@@ -830,10 +907,16 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   }
 
   async function refreshIncoming() {
+    fillAccountSelect(ownAccountSel, ownAccount);
+    ownAccountRow.hidden = usableAccounts().length < 2;
+    if (!ownAccount) {
+      fill(incomingBox, el("p", { class: "muted", text: "Add a Google account to see what is offered to you." }));
+      return;
+    }
     fill(incomingBox, el("p", { class: "muted", text: "Checking…" }));
     let list;
     try {
-      list = await api.listIncoming();
+      list = await api.listIncoming(ownAccount);
     } catch (e) {
       fill(incomingBox, el("p", { class: "pair-err", role: "alert", text: message(e) }));
       return;
@@ -879,6 +962,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     const total = j.done + j.failed + j.left;
     const active = ["scanning", "running", "waiting"].includes(j.status);
     const title = j.direction === "send" ? `Giving "${j.root_name}" to ${j.email}` : `Accepting "${j.root_name}"${j.email ? ` from ${j.email}` : ""}`;
+    const via = manyAccounts() && emailOf(j.account_id) ? `As ${emailOf(j.account_id)} · ` : "";
     const act = (action, label, cls = "btn small") =>
       el("button", { class: cls, "data-action": action, onclick: () => run(() => api.ownershipJobAction(j.id, action)).then(refreshOwnership) }, label);
     return el(
@@ -887,7 +971,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
       el(
         "div",
         { class: "pair-head" },
-        el("div", {}, el("div", { class: "pair-name", text: title }), el("div", { class: "muted", text: j.scope === "everything" ? "Folder and everything inside" : "This folder only" })),
+        el("div", {}, el("div", { class: "pair-name", text: title }), el("div", { class: "muted", text: via + (j.scope === "everything" ? "Folder and everything inside" : "This folder only") })),
         el("span", { class: `badge ${j.status}`, text: STATUS_TEXT[j.status] || j.status }),
       ),
       el("div", { class: "pair-progress-text", text: jobLine(j) }),
@@ -935,9 +1019,9 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     topSearch.hidden = !on;
     topRight.hidden = !on;
     if (!on) accountMenu.hidden = true;
-    const letter = (state.email || "?").trim()[0] || "?";
-    avatarBtn.textContent = letter.toUpperCase();
-    root.querySelector("#menu-avatar").textContent = letter.toUpperCase();
+    setAvatar(avatarBtn, activeAccount);
+    setAvatar(menuAvatar, activeAccount);
+    if (on) void loadPhoto(activeAccount);
     fill(pauseBtn, icon(state.paused ? "play" : "pause"));
     const label = state.paused ? "Resume syncing" : "Pause syncing";
     pauseBtn.setAttribute("aria-label", label);
@@ -953,10 +1037,18 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     accountMenu.hidden = !open;
     avatarBtn.setAttribute("aria-expanded", open ? "true" : "false");
     if (!open) return;
+    renderAccountMenu();
     menuHello.textContent = "Hi!";
     storageText.textContent = "";
+    const id = activeAccount;
+    if (!id) return;
     try {
-      const a = await api.getAccount();
+      const a = await api.getAccount(id);
+      if (id !== activeAccount) return; // the user switched accounts meanwhile
+      if (a.photo) {
+        photos.set(id, a.photo);
+        renderTopBar();
+      }
       menuHello.textContent = a.name ? `Hi, ${a.name}!` : "Hi!";
       if (a.storage) {
         const { usage, limit } = a.storage;
@@ -968,6 +1060,58 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     } catch {
       // The menu still works without the name and storage.
     }
+  }
+
+  /** The other accounts, to switch to; disconnected ones can be removed once they have no folders. */
+  function renderAccountMenu() {
+    const others = accountList().filter((a) => a.id !== activeAccount);
+    disconnectBtn.hidden = !activeAccount;
+    fill(
+      otherAccounts,
+      ...others.map((a) => {
+        const out = !a.signed_in;
+        const label = a.email || a.name || "Google account";
+        const note = a.disconnected ? "Disconnected" : out ? "Signed out" : "";
+        const dot = el("span", { class: "avatar small", "aria-hidden": "true" });
+        setAvatar(dot, a.id);
+        return el(
+          "li",
+          { class: "acct-row", "data-account": a.id },
+          out
+            ? el("span", { class: "acct-main muted" }, dot, el("span", { class: "acct-email", text: label }), el("span", { class: "acct-note", text: note }))
+            : el("button", { class: "acct-main", "data-action": "switch", onclick: () => switchAccount(a.id) }, dot, el("span", { class: "acct-email", text: label }), el("span", { class: "acct-note", text: note })),
+          a.disconnected && !a.folders
+            ? el("button", { class: "btn small", "data-action": "remove-account", onclick: () => removeAccount(a) }, "Remove")
+            : null,
+        );
+      }),
+    );
+  }
+
+  async function switchAccount(id) {
+    activeAccount = id;
+    photoTried.delete(id);
+    renderTopBar();
+    account.textContent = `${emailOf(id) || "Signed in"} · ${state.device.name}`;
+    await toggleAccountMenu(true);
+  }
+
+  async function disconnectActive() {
+    const a = accountById(activeAccount);
+    if (!a) return;
+    const n = a.folders || 0;
+    const folders = n ? `Its ${n} folder${n === 1 ? "" : "s"} will stop syncing until you add the account again.` : "It has no folders on this computer.";
+    if (!api.confirm(`Disconnect ${a.email || "this account"}?\n\n${folders} Your files stay where they are, on this computer and on Drive.`)) return;
+    accountMenu.hidden = true;
+    photos.delete(a.id);
+    photoTried.delete(a.id);
+    await run(() => api.disconnectAccount(a.id));
+  }
+
+  async function removeAccount(a) {
+    if (!api.confirm(`Remove ${a.email || "this account"} from GD Sync?`)) return;
+    await run(() => api.removeAccount(a.id));
+    renderAccountMenu();
   }
 
   // Bytes moved over time, for "10 minutes left".
@@ -1363,25 +1507,29 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   });
 
   async function login() {
+    const fromMenu = !!state?.signed_in;
     loggingIn = true;
     loginBtn.disabled = true;
+    addAccountBtn.disabled = true;
     loginMsg.textContent = "Your browser is open on Google's sign-in page. Come back here when you're done.";
     try {
-      await api.login();
+      const id = await api.login();
       loginMsg.textContent = "";
+      if (id) {
+        activeAccount = id;
+        photoTried.delete(id);
+        photos.delete(id);
+      }
+      accountMenu.hidden = true;
     } catch (e) {
       loginMsg.textContent = message(e);
+      if (fromMenu) window.alert?.(message(e));
     } finally {
       loggingIn = false;
       loginBtn.disabled = false;
+      addAccountBtn.disabled = false;
     }
     await refresh();
-  }
-
-  async function logout() {
-    if (!api.confirm("Sign out? Syncing stops until you sign in again. Your files stay where they are.")) return;
-    settingsLoaded = false;
-    await run(api.logout);
   }
 
   async function quit() {
@@ -1427,6 +1575,10 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   // ----- add-folder flow -----
   function openAdd(relocate = null, mode = "locate") {
     Object.assign(add, { source: "all", stack: [], chosen: null, step: 1, relocate: relocate && relocate.id ? relocate : null, mode });
+    // A folder that moves keeps its account; a new folder or transfer picks one.
+    add.account = (add.relocate && add.relocate.account_id) || activeAccount;
+    fillAccountSelect(addAccountSel, add.account);
+    addAccountRow.hidden = !!add.relocate || usableAccounts().length < 2;
     addError.textContent = "";
     localPath.value = "";
     searchInput.value = "";
@@ -1528,7 +1680,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     fill(remoteList, el("li", { class: "empty", text: "Loading…" }));
     let folders;
     try {
-      folders = await api.listDriveFolders(query);
+      folders = await api.listDriveFolders(add.account, query);
     } catch (e) {
       fill(remoteList, el("li", { class: "empty", text: message(e) }));
       return;
@@ -1632,7 +1784,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     showStep();
     if (/drive\.google\.com|\/folders\//.test(text)) {
       try {
-        const f = await api.resolveDriveFolder(text);
+        const f = await api.resolveDriveFolder(add.account, text);
         add.source = "search";
         renderLocation();
         showFolders(f ? [f] : [], "folder");
@@ -1648,7 +1800,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     renderLocation();
     fill(remoteList, el("li", { class: "empty", text: "Searching…" }));
     try {
-      showFolders(await api.searchDriveFolders(text), "folder");
+      showFolders(await api.searchDriveFolders(add.account, text), "folder");
     } catch (e) {
       fill(remoteList, el("li", { class: "empty", text: message(e) }));
     }
@@ -1702,7 +1854,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     }
     addNext.disabled = true;
     try {
-      await api.addPair(add.chosen.id, localPath.value.trim());
+      await api.addPair(add.account, add.chosen.id, localPath.value.trim());
       closeAdd();
       await refresh();
     } catch (e) {

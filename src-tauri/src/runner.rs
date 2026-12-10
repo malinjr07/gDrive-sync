@@ -176,6 +176,50 @@ type Callback = Arc<dyn Fn() + Send + Sync>;
 type Statuses = Arc<Mutex<HashMap<String, PairStatus>>>;
 type Predicate = Box<dyn Fn() -> bool + Send + Sync>;
 
+/// What every account's runner shares: one activity list, one conflict list and one
+/// status table, so the UI sees all accounts together.
+#[derive(Clone)]
+pub struct Shared {
+    log: Arc<EventLog>,
+    conflicts: Arc<ConflictStore>,
+    status: Statuses,
+}
+
+impl Shared {
+    /// Opens the activity log and the conflict list in `data_dir`.
+    #[must_use]
+    pub fn open(data_dir: &std::path::Path, pairs: &[PairConfig]) -> Self {
+        Self {
+            log: Arc::new(EventLog::open(data_dir.join("activity.log"))),
+            conflicts: Arc::new(ConflictStore::open(data_dir, pairs)),
+            status: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Conflicts waiting for the user.
+    #[must_use]
+    pub fn conflicts(&self) -> Arc<ConflictStore> {
+        Arc::clone(&self.conflicts)
+    }
+
+    /// Status of every pair of every account.
+    #[must_use]
+    pub fn status(&self) -> HashMap<String, PairStatus> {
+        self.status.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// One page of activity, newest first.
+    #[must_use]
+    pub fn activity_page(&self, offset: usize, limit: usize) -> ActivityPage {
+        self.log.page(offset, limit)
+    }
+
+    /// Records an app-level event.
+    pub fn note(&self, e: Event) {
+        self.log.push(e);
+    }
+}
+
 /// Runs sync cycles for all pairs.
 pub struct Runner<R> {
     data_dir: PathBuf,
@@ -192,6 +236,8 @@ pub struct Runner<R> {
     force: AtomicBool,
     signed_in: Predicate,
     on_change: Callback,
+    /// The account whose folders this runner syncs; `None` syncs every folder.
+    account: Option<String>,
 }
 
 /// Which side a run's error says is gone, if any.
@@ -236,16 +282,27 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
     /// Uses a config shared with the IPC commands.
     #[must_use]
     pub fn with_config(data_dir: PathBuf, remote: R, cfg: Arc<tokio::sync::Mutex<Config>>) -> Self {
-        let log = Arc::new(EventLog::open(data_dir.join("activity.log")));
         let pairs = cfg.try_lock().map(|c| c.pairs.clone()).unwrap_or_default();
-        let conflicts = Arc::new(ConflictStore::open(&data_dir, &pairs));
+        let shared = Shared::open(&data_dir, &pairs);
+        Self::with_shared(data_dir, remote, cfg, shared)
+    }
+
+    /// Like [`Runner::with_config`], sharing the activity, conflicts and status with
+    /// the runners of the other accounts.
+    #[must_use]
+    pub fn with_shared(
+        data_dir: PathBuf,
+        remote: R,
+        cfg: Arc<tokio::sync::Mutex<Config>>,
+        shared: Shared,
+    ) -> Self {
         Self {
-            conflicts,
+            conflicts: shared.conflicts,
             data_dir,
             remote,
             cfg,
-            status: Arc::new(Mutex::new(HashMap::new())),
-            log,
+            status: shared.status,
+            log: shared.log,
             token: tokio::sync::Mutex::new(None),
             last_full: Mutex::new(HashMap::new()),
             last_clean: Mutex::new(None),
@@ -254,7 +311,20 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             force: AtomicBool::new(false),
             signed_in: Box::new(|| true),
             on_change: Arc::new(|| {}),
+            account: None,
         }
+    }
+
+    /// Makes this runner sync only the folders of one Google account (ACCT-010).
+    #[must_use]
+    pub fn account(mut self, id: &str) -> Self {
+        self.account = Some(id.to_string());
+        self
+    }
+
+    /// Whether this runner is the one that syncs `p`.
+    fn owns(&self, p: &PairConfig) -> bool {
+        self.account.as_deref().is_none_or(|a| a == p.account_id)
     }
 
     /// Sets how to tell whether the user is signed in.
@@ -369,17 +439,20 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
     pub async fn cycle(&self, force: bool) {
         let _busy = self.busy.lock().await;
         let cfg = self.cfg.lock().await.clone();
+        let pairs: Vec<PairConfig> = cfg.pairs.iter().filter(|p| self.owns(p)).cloned().collect();
         if !(self.signed_in)() {
-            for p in &cfg.pairs {
+            let msg = self.signed_out_message(&cfg);
+            for p in &pairs {
                 self.set_status(&p.id, |s| {
                     s.state = "waiting".into();
-                    s.last_error = Some("Sign in to Google to start syncing.".into());
+                    s.last_error = Some(msg.clone());
+                    s.progress = None;
                 });
             }
             return;
         }
         if cfg.paused {
-            for p in &cfg.pairs {
+            for p in &pairs {
                 self.set_status(&p.id, |s| {
                     s.state = "paused".into();
                     s.progress = None;
@@ -434,7 +507,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             progress: None,
         };
 
-        for p in &cfg.pairs {
+        for p in &pairs {
             if !p.enabled {
                 self.set_status(&p.id, |s| s.state = "paused".into());
                 continue;
@@ -536,6 +609,20 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                     });
                 }
             }
+        }
+    }
+
+    /// What a waiting folder says while its account is signed out.
+    fn signed_out_message(&self, cfg: &Config) -> String {
+        let acct = self.account.as_deref().and_then(|id| cfg.account(id));
+        match acct {
+            Some(a) if a.disconnected && !a.email.is_empty() => {
+                format!("{} is disconnected. Add the account again to carry on.", a.email)
+            }
+            Some(a) if !a.email.is_empty() => {
+                format!("Sign in to {} again to carry on syncing.", a.email)
+            }
+            _ => "Sign in to Google to start syncing.".into(),
         }
     }
 

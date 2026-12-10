@@ -4,6 +4,9 @@ import { createApp, progressText, fmtBytes, etaText } from "../src/app.js";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
+const A1 = { id: "a1", email: "me@gmail.com", name: "Mozadik Trueman", signed_in: true, disconnected: false, folders: 0 };
+const A2 = { id: "a2", email: "work@example.com", name: "Work", signed_in: true, disconnected: false, folders: 0 };
+
 function baseState(over = {}) {
   return {
     version: "0.1.0",
@@ -12,6 +15,7 @@ function baseState(over = {}) {
     email: "me@gmail.com",
     device: { id: "abc", name: "ubuntu-pc" },
     settings: { recovery_path: "/home/u/.local/share/gd-sync/Recovery", retention_days: 30, interval_secs: 30, parallel_files: 30, parallel_mb: 100, autostart: false },
+    accounts: [A1],
     pairs: [],
     devices: [{ name: "ubuntu-pc", files: 0, last_sync_ms: null, this: true }],
     ...over,
@@ -21,8 +25,11 @@ function baseState(over = {}) {
 function fakeApi(state) {
   return {
     getState: vi.fn(async () => state()),
-    login: vi.fn(async () => {}),
-    logout: vi.fn(async () => {}),
+    login: vi.fn(async () => "a1"),
+    addAccount: vi.fn(async () => "a1"),
+    disconnectAccount: vi.fn(async () => {}),
+    removeAccount: vi.fn(async () => {}),
+    openLegal: vi.fn(async () => {}),
     listDriveFolders: vi.fn(async () => []),
     searchDriveFolders: vi.fn(async () => []),
     resolveDriveFolder: vi.fn(async () => null),
@@ -77,6 +84,81 @@ const type = (sel, value) => {
   el.value = value;
   el.dispatchEvent(new Event("input", { bubbles: true }));
 };
+
+describe("UI-030 several accounts (0.3.0)", () => {
+  const two = (over = {}) => baseState({ accounts: [A1, A2], ...over });
+
+  it("lists the other accounts in the menu and switches the working account", async () => {
+    const api = fakeApi(() => two());
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("#avatar");
+    expect(root.querySelectorAll("#other-accounts .acct-row").length).toBe(1);
+    expect($("#other-accounts").textContent).toContain("work@example.com");
+    await click('#other-accounts [data-action="switch"]');
+    expect(api.getAccount).toHaveBeenLastCalledWith("a2");
+    await click("#manage-storage");
+    expect(api.openStorage).toHaveBeenLastCalledWith("a2");
+  });
+
+  it("Add account calls login from the menu and keeps the app open", async () => {
+    const api = fakeApi(() => two());
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("#avatar");
+    await click("#add-account-btn");
+    expect(api.login).toHaveBeenCalledTimes(1);
+    expect(visible("#app")).toBe(true);
+  });
+
+  it("Disconnect asks first, then disconnects only the working account", async () => {
+    const api = fakeApi(() => two());
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("#avatar");
+    api.confirm.mockReturnValueOnce(false);
+    await click("#disconnect");
+    expect(api.disconnectAccount).not.toHaveBeenCalled();
+    await click("#avatar");
+    await click("#disconnect");
+    expect(api.disconnectAccount).toHaveBeenCalledWith("a1");
+  });
+
+  it("Privacy policy and Terms open through Rust", async () => {
+    const api = fakeApi(() => baseState());
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("#avatar");
+    await click("#legal-privacy");
+    expect(api.openLegal).toHaveBeenLastCalledWith("privacy");
+    await click("#legal-terms");
+    expect(api.openLegal).toHaveBeenLastCalledWith("terms");
+  });
+
+  it("shows which account each folder uses only when there are several", async () => {
+    const mk = (n) => baseState({ accounts: n === 1 ? [A1] : [A1, { ...A2, signed_in: false }], pairs: [pair({ account_id: "a2" })] });
+    let api = fakeApi(() => mk(2));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect(root.querySelector(".pair .acct-chip").textContent).toBe("work@example.com");
+    expect(root.querySelector(".pair .acct-chip").classList.contains("off")).toBe(true);
+    app.destroy?.();
+    root.innerHTML = "";
+    api = fakeApi(() => mk(1));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect(root.querySelector(".pair .acct-chip")).toBeNull();
+  });
+
+  it("Quit is in Settings", async () => {
+    const api = fakeApi(() => baseState());
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("#open-settings");
+    await click("#quit");
+    expect(api.quit).toHaveBeenCalled();
+  });
+});
 
 describe("UI-001 sign-in flow", () => {
   it("shows only 'Sign in with Google' and moves to the main screens after sign-in", async () => {
@@ -217,7 +299,7 @@ describe("UI-003 / UI-004 add-folder flow", () => {
     const places = [...root.querySelectorAll("#remote-list [data-place]")].map((li) => li.dataset.folder);
     expect(places).toEqual(["root", "drives", "computers", "shared"]);
     await click("#remote-list [data-folder='root']");
-    expect(api.listDriveFolders).toHaveBeenCalledWith("root");
+    expect(api.listDriveFolders).toHaveBeenCalledWith("a1", "root");
     expect($("#current-location").textContent).toContain("My Drive");
 
     const items = root.querySelectorAll("#remote-list [data-folder]");
@@ -234,7 +316,7 @@ describe("UI-003 / UI-004 add-folder flow", () => {
     await click("#pick-local");
     expect($("#local-path").value).toBe("/home/u/Work");
     await click("#add-next");
-    expect(api.addPair).toHaveBeenCalledWith("fid", "/home/u/Work"); // UI-004
+    expect(api.addPair).toHaveBeenCalledWith("a1", "fid", "/home/u/Work"); // UI-004
     expect(visible("#add-dialog")).toBe(false);
   });
 
@@ -246,7 +328,7 @@ describe("UI-003 / UI-004 add-folder flow", () => {
     await app.refresh();
     await click("#add-pair");
     await click("#remote-list [data-folder='shared']");
-    expect(api.listDriveFolders).toHaveBeenLastCalledWith("shared");
+    expect(api.listDriveFolders).toHaveBeenLastCalledWith("a1", "shared");
     root.querySelector("#remote-list [data-folder='fid']").click();
     await flush();
     await click("#add-next");
@@ -271,15 +353,15 @@ describe("UI-009b picker places, tabs and search", () => {
     await app.refresh();
     await click("#add-pair");
     await click("#remote-list [data-folder='drives']");
-    expect(api.listDriveFolders).toHaveBeenLastCalledWith("drives");
+    expect(api.listDriveFolders).toHaveBeenLastCalledWith("a1", "drives");
     expect($("#remote-list").textContent).toContain("Team Drive");
     await click("#current-location .crumb"); // back to All locations
     await click("#remote-list [data-folder='computers']");
-    expect(api.listDriveFolders).toHaveBeenLastCalledWith("computers");
+    expect(api.listDriveFolders).toHaveBeenLastCalledWith("a1", "computers");
     root.querySelector("#remote-list [data-folder='c1']").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     await flush();
     await flush();
-    expect(api.listDriveFolders).toHaveBeenLastCalledWith("c1");
+    expect(api.listDriveFolders).toHaveBeenLastCalledWith("a1", "c1");
     expect($("#current-location").textContent).toContain("My Laptop");
     expect($("#add-next").disabled).toBe(false); // the open folder itself can be chosen
     expect($("#add-next").textContent).toContain("My Laptop");
@@ -292,15 +374,15 @@ describe("UI-009b picker places, tabs and search", () => {
     await app.refresh();
     await click("#add-pair");
     await click("[data-source='suggested']");
-    expect(api.listDriveFolders).toHaveBeenLastCalledWith("recent");
+    expect(api.listDriveFolders).toHaveBeenLastCalledWith("a1", "recent");
     await click("[data-source='starred']");
-    expect(api.listDriveFolders).toHaveBeenLastCalledWith("starred");
+    expect(api.listDriveFolders).toHaveBeenLastCalledWith("a1", "starred");
     await click("#folder-search-toggle");
     type("#folder-search", "2026");
     $("#folder-search").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     await flush();
     await flush();
-    expect(api.searchDriveFolders).toHaveBeenCalledWith("2026");
+    expect(api.searchDriveFolders).toHaveBeenCalledWith("a1", "2026");
     expect($("#remote-list").textContent).toContain("Invoices 2026");
   });
 });
@@ -701,7 +783,7 @@ describe("OWN-015 ownership tab", () => {
     expect(visible("#choice-dialog")).toBe(true);
     type("#own-email", "bob@gmail.com");
     await click("[data-choice='everything']");
-    expect(api.startTransfer).toHaveBeenLastCalledWith("fid", "bob@gmail.com", "everything");
+    expect(api.startTransfer).toHaveBeenLastCalledWith("a1", "fid", "bob@gmail.com", "everything");
     expect(visible("#choice-dialog")).toBe(false);
   });
 
@@ -719,7 +801,7 @@ describe("OWN-015 ownership tab", () => {
     expect(api.acceptTransfer).not.toHaveBeenCalled();
     await click("[data-offer='off1'] [data-action='accept']");
     await click("[data-choice='folder_only']");
-    expect(api.acceptTransfer).toHaveBeenCalledWith("off1", "folder_only", "alice@gmail.com");
+    expect(api.acceptTransfer).toHaveBeenCalledWith("a1", "off1", "folder_only", "alice@gmail.com");
   });
 
   it("shows each transfer's progress, next batch and controls", async () => {
@@ -853,7 +935,7 @@ describe("UI-020 Google Drive-style layout", () => {
     expect(api.setPaused).toHaveBeenLastCalledWith(false);
   });
 
-  it("account menu shows the name, storage, and sign out / quit", async () => {
+  it("account menu shows the name, storage, add account, disconnect and legal links", async () => {
     const api = fakeApi(() => baseState());
     app = createApp(root, api, { pollMs: 0 });
     await app.refresh();
@@ -864,9 +946,15 @@ describe("UI-020 Google Drive-style layout", () => {
     expect($("#menu-hello").textContent).toBe("Hi, Mozadik Trueman!");
     expect($("#storage-text").textContent).toBe("9% of 5.0 TB used");
     await click("#manage-storage");
-    expect(api.openStorage).toHaveBeenCalled();
-    expect($("#account-menu #logout")).not.toBeNull();
-    expect($("#account-menu #quit")).not.toBeNull();
+    expect(api.openStorage).toHaveBeenCalledWith("a1");
+    expect($("#account-menu #add-account-btn")).not.toBeNull();
+    expect($("#account-menu #disconnect")).not.toBeNull();
+    expect($("#account-menu #legal-privacy")).not.toBeNull();
+    expect($("#account-menu #legal-terms")).not.toBeNull();
+    // Quit and Sync now are no longer in the popup (Quit lives in Settings).
+    expect($("#account-menu #quit")).toBeNull();
+    expect($("#account-menu #logout")).toBeNull();
+    expect($("#sync-now")).toBeNull();
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     expect(visible("#account-menu")).toBe(false);
   });
@@ -892,7 +980,7 @@ describe("UI-020 Google Drive-style layout", () => {
     app = createApp(root, api, { pollMs: 0 });
     await app.refresh();
     await click("#ql-drive");
-    expect(api.openDrive).toHaveBeenCalled();
+    expect(api.openDrive).toHaveBeenCalledWith(null, "a1");
     await click("#ql-give");
     expect(visible("#tab-ownership")).toBe(true);
     await click("#add-pair");

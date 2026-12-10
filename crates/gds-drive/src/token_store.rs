@@ -120,15 +120,48 @@ impl TokenStore for KeyringStore {
     }
 }
 
-/// The keychain when it works on this system, otherwise `<data_dir>/token.json`.
+/// Keychain service name.
+const SERVICE: &str = "gd-sync";
+/// Keychain user name of the single sign-in kept by 0.2.
+const LEGACY_USER: &str = "google-account";
+
+/// Keeps only letters and digits, so an account ID can never reach outside its
+/// own keychain entry or token file.
+fn safe_id(id: &str) -> String {
+    id.chars().filter(char::is_ascii_alphanumeric).collect()
+}
+
+/// The keychain entry of one account: `google-account:<id>` (ACCT-004).
 #[must_use]
-pub fn default_store(data_dir: &Path) -> Arc<dyn TokenStore> {
-    let k = KeyringStore::new("gd-sync", "google-account");
+pub fn account_key(id: &str) -> String {
+    format!("{LEGACY_USER}:{}", safe_id(id))
+}
+
+/// The private file of one account when there is no keychain: `<data_dir>/tokens/<id>.json`.
+#[must_use]
+pub fn account_token_path(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join("tokens").join(format!("{}.json", safe_id(id)))
+}
+
+/// Where one account's sign-in is kept: the OS keychain when it works on this
+/// system, otherwise a private file under `<data_dir>/tokens/`.
+#[must_use]
+pub fn account_store(data_dir: &Path, id: &str) -> Arc<dyn TokenStore> {
+    let k = KeyringStore::new(SERVICE, &account_key(id));
     match k.load() {
         Ok(_) => Arc::new(k),
         Err(e) => {
             tracing::warn!("OS keychain unavailable ({e}); storing the sign-in in a private file instead");
-            Arc::new(FileStore::new(data_dir.join("token.json")))
+            Arc::new(FileStore::new(account_token_path(data_dir, id)))
         }
     }
+}
+
+/// The places 0.2 kept its single sign-in: the keychain entry, then `<data_dir>/token.json`.
+#[must_use]
+pub fn legacy_stores(data_dir: &Path) -> Vec<Arc<dyn TokenStore>> {
+    vec![
+        Arc::new(KeyringStore::new(SERVICE, LEGACY_USER)),
+        Arc::new(FileStore::new(data_dir.join("token.json"))),
+    ]
 }

@@ -49,6 +49,7 @@ impl Env {
         let local = dir.path().join("mirror");
         let pair = PairConfig {
             id: "p1".into(),
+            account_id: String::new(),
             remote_id: ROOT.into(),
             remote_name: "Shared".into(),
             remote_owner: None,

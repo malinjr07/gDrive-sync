@@ -58,3 +58,13 @@ Use two personal Google accounts, both added as test users while the app is in T
 6. Pause a running transfer, quit the app, start it again, Resume: it continues where it stopped.
 7. Revoke the app's access (myaccount.google.com → Security → Third-party access) during a transfer:
    it pauses with "Sign in to Google again"; after signing in it continues.
+
+## Several accounts (0.3.0)
+
+1. Sign in with account A, add a folder. Account menu → Add account → sign in with B, add a folder as B.
+   Both sync at the same time; folder cards show the account.
+2. Add account again with A: no duplicate appears.
+3. Revoke only B at myaccount.google.com: B's folders wait with a sign-in message; A keeps syncing.
+4. Disconnect B in the menu: B's folders stay listed and paused; no files change. Add B again: they resume.
+5. Upgrade a 0.2.0 install: it opens signed in, with one account owning all folders and transfers.
+6. The menu shows your picture; Privacy policy and Terms of service open in the browser. Quit works from Settings and the tray.

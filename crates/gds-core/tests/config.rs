@@ -4,7 +4,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gds_core::config::{overlaps, validate_settings, Config, ConfigError, PairConfig};
+use gds_core::config::{
+    overlaps, validate_settings, AccountIdentity, Config, ConfigError, PairConfig, MAX_ACCOUNTS,
+};
 use gds_core::names::Os;
 
 fn abs(p: &str) -> PathBuf {
@@ -20,6 +22,7 @@ fn with_pair(local: &Path) -> Config {
     let mut c = Config::load_or_init(dir.path(), "host").unwrap();
     c.pairs.push(PairConfig {
         id: "p1".into(),
+        account_id: String::new(),
         remote_id: "r1".into(),
         remote_name: "Work".into(),
         remote_owner: None,
@@ -152,4 +155,128 @@ fn sec_020_config_file_is_private() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+fn who(google_id: Option<&str>, email: &str) -> AccountIdentity {
+    AccountIdentity {
+        google_id: google_id.map(Into::into),
+        email: email.into(),
+        name: "Name".into(),
+    }
+}
+
+fn fresh() -> (tempfile::TempDir, Config) {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Config::load_or_init(dir.path(), "host").unwrap();
+    (dir, c)
+}
+
+#[test]
+fn acct_001_accounts_are_added_with_their_own_random_ids() {
+    let (_d, mut c) = fresh();
+    assert!(c.accounts.is_empty(), "a new install has no account yet");
+    let a = c.upsert_account(&who(Some("g1"), "ann@gmail.com")).unwrap();
+    let b = c.upsert_account(&who(Some("g2"), "bob@gmail.com")).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(c.accounts.len(), 2);
+    assert!(!a.is_empty() && a.chars().all(|ch| ch.is_ascii_hexdigit()));
+}
+
+#[test]
+fn acct_003_signing_in_again_updates_the_account_instead_of_adding_a_copy() {
+    let (_d, mut c) = fresh();
+    let id = c.upsert_account(&who(Some("g1"), "ann@gmail.com")).unwrap();
+    c.accounts[0].disconnected = true;
+    // Same Google ID, new email (the user renamed the address): the same account.
+    let again = c.upsert_account(&who(Some("g1"), "ann.new@gmail.com")).unwrap();
+    assert_eq!(again, id);
+    assert_eq!(c.accounts.len(), 1);
+    assert_eq!(c.accounts[0].email, "ann.new@gmail.com");
+    assert!(!c.accounts[0].disconnected, "signing in again reconnects it");
+    // No Google ID known on either side: the email decides, ignoring case.
+    let (_d2, mut c2) = fresh();
+    let first = c2.upsert_account(&who(None, "Ann@Gmail.com")).unwrap();
+    assert_eq!(c2.upsert_account(&who(None, "ann@gmail.com")).unwrap(), first);
+    assert_eq!(c2.accounts.len(), 1);
+}
+
+#[test]
+fn acct_003_google_id_is_checked_before_the_email() {
+    let (_d, mut c) = fresh();
+    let a = c.upsert_account(&who(Some("g1"), "ann@gmail.com")).unwrap();
+    let b = c.upsert_account(&who(Some("g2"), "bob@gmail.com")).unwrap();
+    // Bob's address now arrives with Ann's Google ID: Google's ID wins.
+    assert_eq!(c.upsert_account(&who(Some("g1"), "bob@gmail.com")).unwrap(), a);
+    assert_ne!(a, b);
+}
+
+#[test]
+fn acct_002_at_most_ten_accounts_per_computer() {
+    let (_d, mut c) = fresh();
+    for i in 0..MAX_ACCOUNTS {
+        c.upsert_account(&who(Some(&format!("g{i}")), &format!("u{i}@gmail.com"))).unwrap();
+    }
+    let err = c.upsert_account(&who(Some("g99"), "late@gmail.com")).unwrap_err();
+    assert!(matches!(err, ConfigError::Invalid(_)));
+    assert!(err.to_string().contains("10"), "{err}");
+    assert_eq!(c.accounts.len(), MAX_ACCOUNTS);
+    // An account that is already here can still sign in again at the limit.
+    assert!(c.upsert_account(&who(Some("g3"), "u3@gmail.com")).is_ok());
+}
+
+#[test]
+fn acct_005_only_a_disconnected_account_without_folders_can_be_removed() {
+    let (d, mut c) = fresh();
+    let id = c.upsert_account(&who(Some("g1"), "ann@gmail.com")).unwrap();
+    assert!(c.remove_account(&id).is_err(), "still connected");
+    c.accounts[0].disconnected = true;
+    let p = PairConfig {
+        id: "p1".into(),
+        account_id: id.clone(),
+        remote_id: "r".into(),
+        remote_name: "W".into(),
+        remote_owner: None,
+        remote_path: Vec::new(),
+        local_path: d.path().join("x"),
+        enabled: true,
+        missing: None,
+    };
+    c.pairs.push(p);
+    assert!(c.remove_account(&id).is_err(), "it still has a folder");
+    c.pairs.clear();
+    assert!(c.remove_account(&id).is_ok());
+    assert!(c.accounts.is_empty());
+    assert!(c.remove_account(&id).is_err(), "already gone");
+}
+
+#[test]
+fn acct_012_settings_from_0_2_still_load_and_folders_get_the_first_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = abs("/work");
+    let old = format!(
+        r#"{{"device_id": "d1", "device_name": "pc", "recovery_path": {}, "retention_days": 30, "interval_secs": 30,
+            "pairs": [{{"id": "p1", "remote_id": "r1", "remote_name": "Work", "local_path": {}}}]}}"#,
+        serde_json::to_string(&abs("/rec")).unwrap(),
+        serde_json::to_string(&local).unwrap()
+    );
+    fs::write(dir.path().join("config.json"), old).unwrap();
+    let mut c = Config::load_or_init(dir.path(), "pc").unwrap();
+    assert!(c.accounts.is_empty());
+    assert_eq!(c.pairs[0].account_id, "", "0.2 folders have no account until the upgrade");
+    assert_eq!(c.assign_unowned_pairs("acct1"), 1);
+    assert_eq!(c.pairs[0].account_id, "acct1");
+    assert_eq!(c.assign_unowned_pairs("acct2"), 0, "folders that have an account are left alone");
+    c.save(dir.path()).unwrap();
+    let again = Config::load_or_init(dir.path(), "pc").unwrap();
+    assert_eq!(again.pairs[0].account_id, "acct1");
+}
+
+#[test]
+fn acct_015_every_folder_records_its_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = with_pair(&abs("/a"));
+    c.pairs[0].account_id = "acct9".into();
+    c.save(dir.path()).unwrap();
+    let back = Config::load_or_init(dir.path(), "pc").unwrap();
+    assert_eq!(back.pairs[0].account_id, "acct9");
 }

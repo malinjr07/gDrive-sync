@@ -185,6 +185,10 @@ impl Default for Batching {
 pub struct Job {
     /// ID.
     pub id: String,
+    /// The Google account this transfer runs as (an account ID of this computer).
+    /// Empty only in jobs saved by 0.2, until the upgrade assigns the first account.
+    #[serde(default)]
+    pub account_id: String,
     /// Send or accept.
     pub direction: Direction,
     /// Folder only or everything.
@@ -256,6 +260,7 @@ impl Job {
     ) -> Self {
         Self {
             id,
+            account_id: String::new(),
             direction,
             scope,
             root_id: root.id.clone(),
@@ -278,6 +283,13 @@ impl Job {
             verified: false,
             last_error: None,
         }
+    }
+
+    /// The same job, run as `account_id`.
+    #[must_use]
+    pub fn for_account(mut self, account_id: &str) -> Self {
+        self.account_id = account_id.to_string();
+        self
     }
 
     /// Whether the job still has work to do.
@@ -651,6 +663,19 @@ impl JobFiles {
     /// Deletes a job's file.
     pub fn remove(&self, id: &str) {
         let _ = fs::remove_file(self.path(id));
+    }
+
+    /// Upgrade from 0.2: gives every saved job that has no account to `account_id`.
+    /// Returns how many jobs were changed.
+    pub fn assign_unowned(&self, account_id: &str) -> usize {
+        let mut n = 0;
+        for mut job in self.load_all().into_iter().filter(|j| j.account_id.is_empty()) {
+            job.account_id = account_id.to_string();
+            if self.save(&job).is_ok() {
+                n += 1;
+            }
+        }
+        n
     }
 }
 

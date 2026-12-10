@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.3.0 (2026-12-10)
+
+### New: several Google accounts at once
+
+- **Up to 10 accounts per computer**, each with its own folders, syncing at the same time.
+- **Add account / Disconnect** in the account menu (your picture, top right). Folder cards and
+  transfers show which account they use when there is more than one.
+- **Signing in again updates the account** instead of adding a copy (matched by Google's stable ID,
+  then by email).
+- **One account signed out stops only its own folders and transfers.** The others keep going.
+- **Disconnect** revokes and deletes that account's sign-in. Its folders stay listed and paused, and
+  continue when you add the account again. Your files are never touched.
+- **Quota.** Each account gets 250,000 quota units per minute, and all accounts together share
+  800,000 per minute.
+- **Upgrading from 0.2** moves your existing sign-in to the first account and assigns all folders and
+  transfers to it, offline.
+
+### Also in this release
+
+- The account menu shows your Google profile picture (downloaded by GD Sync from googleusercontent.com,
+  without your sign-in token), plus links to the Privacy policy and Terms of service.
+- **Quit** moved to Settings (it stays in the tray menu). **Sync now** is gone from the popup (it stays
+  in the tray menu).
+- Added `PRIVACY.md` and `TERMS.md`. `GDS_PRIVACY_URL` and `GDS_TERMS_URL` in `.env` override the links.
+
 ## 0.2.0 (2026-12-08)
 
 ### New: ownership transfer of whole folder trees

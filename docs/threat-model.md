@@ -35,3 +35,11 @@ Method: STRIDE over the data flows below. Review on every release (SEC-025).
 | Tampering | A shared folder's "offered to you" property is forged by someone else | It only lists the folder; accepting still needs the user's confirmation and Drive's own `canAcceptOwnership`; items not offered are skipped | OWN-005, OWN-012 |
 | Denial of service | Thousands of ownership emails get the account rate-limited or flagged | Batches of at most 1000 with a wait; one-hour pause on `sharingRateLimitExceeded`; stop after the first item if Drive ignores the request; quota pacing | OWN-003, OWN-004, OWN-008, NET-022 |
 | Supply chain | Vulnerable or malicious dependency | cargo-audit, cargo-deny, npm audit, lock files | SEC-016..018 |
+
+## Added in 0.3.0 (several accounts)
+
+- **Token isolation.** Each account's sign-in lives under its own random ID in the OS keychain or a `tokens/<id>.json` file (owner-only permissions). Disconnect revokes and deletes it.
+- **No cross-account actions.** Every folder pair and job carries its account ID; a runner only touches its own account's pairs.
+- **Quota.** Per-account and shared budgets keep several accounts from exhausting Google's limits.
+- **Profile picture.** Fetched by Rust only from `googleusercontent.com` over https, without the token, size-capped and handed to the UI as a `data:` URL, so the CSP stays `img-src 'self' data:`.
+- **Legal links.** Opened only if they are https URLs.

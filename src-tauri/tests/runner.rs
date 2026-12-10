@@ -83,6 +83,7 @@ async fn perf_001_idle_cycle_does_not_list_drive() {
     let mut cfg = Config::load_or_init(&data, "pc").unwrap();
     cfg.pairs.push(PairConfig {
         id: "p1".into(),
+        account_id: String::new(),
         remote_id: ROOT.into(),
         remote_name: "Shared".into(),
         remote_owner: None,
@@ -123,6 +124,7 @@ async fn perf_007_progress_drives_ui_refresh_and_clears_after_run() {
     let mut cfg = Config::load_or_init(&data, "pc").unwrap();
     cfg.pairs.push(PairConfig {
         id: "p1".into(),
+        account_id: String::new(),
         remote_id: ROOT.into(),
         remote_name: "Shared".into(),
         remote_owner: None,
@@ -232,6 +234,7 @@ fn one_pair(dir: &std::path::Path) -> std::path::PathBuf {
     let mut cfg = Config::load_or_init(&data, "pc").unwrap();
     cfg.pairs.push(PairConfig {
         id: "p1".into(),
+        account_id: String::new(),
         remote_id: ROOT.into(),
         remote_name: "Shared".into(),
         remote_owner: None,
@@ -331,6 +334,7 @@ async fn pair_013_drive_path_is_shown_and_follows_moves() {
     let mut cfg = Config::load_or_init(&data, "pc").unwrap();
     cfg.pairs.push(PairConfig {
         id: "p1".into(),
+        account_id: String::new(),
         remote_id: reels.clone(),
         remote_name: "Reels".into(),
         remote_owner: None,

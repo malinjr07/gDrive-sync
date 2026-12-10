@@ -91,6 +91,7 @@ pub async fn add_pair<R: Remote>(
     fs::create_dir_all(local).map_err(|e| format!("Could not create {}: {e}", local.display()))?;
     let pair = PairConfig {
         id: random_id(6),
+        account_id: String::new(),
         remote_id: f.id,
         remote_name: f.name,
         remote_owner: if f.owned_by_me { None } else { f.owner },
@@ -341,6 +342,84 @@ pub fn dotenv_candidates() -> Vec<PathBuf> {
         out.push(dir.join(".env"));
     }
     out
+}
+
+/// The two legal pages the account menu links to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Legal {
+    /// The privacy policy.
+    Privacy,
+    /// The terms of service.
+    Terms,
+}
+
+impl Legal {
+    fn env_key(self) -> &'static str {
+        match self {
+            Self::Privacy => "GDS_PRIVACY_URL",
+            Self::Terms => "GDS_TERMS_URL",
+        }
+    }
+
+    fn file(self) -> &'static str {
+        match self {
+            Self::Privacy => "PRIVACY.md",
+            Self::Terms => "TERMS.md",
+        }
+    }
+}
+
+/// `s` as a normalised `https` address without a user name or password, or `None`.
+/// Only such addresses are ever opened from the app (ACCT-017).
+#[must_use]
+pub fn https_url(s: &str) -> Option<String> {
+    let u = url::Url::parse(s.trim()).ok()?;
+    (u.scheme() == "https" && u.host_str().is_some() && u.username().is_empty() && u.password().is_none())
+        .then(|| u.to_string())
+}
+
+/// Where a legal page lives: `GDS_PRIVACY_URL` / `GDS_TERMS_URL` from the
+/// environment or a `.env` file when they are valid `https` addresses, otherwise
+/// the page in the repository (`<repository>/blob/main/PRIVACY.md`).
+#[must_use]
+pub fn legal_url(
+    kind: Legal,
+    env: impl Fn(&str) -> Option<String>,
+    dotenv_files: &[PathBuf],
+    repository: &str,
+) -> Option<String> {
+    let key = kind.env_key();
+    if let Some(u) = env(key).as_deref().and_then(https_url) {
+        return Some(u);
+    }
+    for f in dotenv_files {
+        let Ok(raw) = fs::read_to_string(f) else { continue };
+        let pairs = parse_dotenv(&raw);
+        if let Some(u) = pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| https_url(v))
+        {
+            return Some(u);
+        }
+    }
+    let repo = repository.trim().trim_end_matches('/');
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    https_url(&format!("{repo}/blob/main/{}", kind.file()))
+}
+
+/// Drive's own address for opening a folder, home page or storage page as one of
+/// several signed-in Google accounts (`authuser` picks the account).
+#[must_use]
+pub fn drive_web_url(base: &str, email: Option<&str>) -> String {
+    match email.filter(|e| !e.is_empty()) {
+        Some(e) => match url::Url::parse_with_params(base, [("authuser", e)]) {
+            Ok(u) => u.to_string(),
+            Err(_) => base.to_string(),
+        },
+        None => base.to_string(),
+    }
 }
 
 #[cfg(test)]

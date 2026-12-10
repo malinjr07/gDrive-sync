@@ -28,7 +28,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             "open" => show_main(app),
             "sync" => {
                 if let Some(s) = app.try_state::<AppState>() {
-                    s.runner.sync_now();
+                    s.hub.sync_now();
                 }
             }
             "quit" => app.exit(0),

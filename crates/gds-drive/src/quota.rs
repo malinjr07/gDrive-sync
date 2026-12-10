@@ -31,8 +31,13 @@ use reqwest::Method;
 
 /// Google's per-user, per-project limit (units per minute).
 pub const USER_UNITS_PER_MIN: u64 = 325_000;
-/// What GD Sync allows itself by default (units per minute).
+/// Google's per-project limit, shared by every user of the app (units per minute).
+pub const PROJECT_UNITS_PER_MIN: u64 = 1_000_000;
+/// What GD Sync allows itself by default, per account (units per minute).
 pub const DEFAULT_UNITS_PER_MIN: u64 = 250_000;
+/// What all accounts on one computer may use together (units per minute): below
+/// the per-project limit, which every user of the app shares (ACCT-020).
+pub const ALL_ACCOUNTS_UNITS_PER_MIN: u64 = 800_000;
 
 /// Units one request costs.
 #[must_use]

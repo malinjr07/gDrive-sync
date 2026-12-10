@@ -29,6 +29,8 @@ pub struct OwnershipManager<A> {
     on_change: Mutex<Callback>,
     wake: tokio::sync::Notify,
     run_lock: tokio::sync::Mutex<()>,
+    /// The account this manager works for; `None` handles every job.
+    account: Option<String>,
 }
 
 impl<A: OwnershipApi> OwnershipManager<A> {
@@ -45,7 +47,31 @@ impl<A: OwnershipApi> OwnershipManager<A> {
             on_change: Mutex::new(Arc::new(|| {})),
             wake: tokio::sync::Notify::new(),
             run_lock: tokio::sync::Mutex::new(()),
+            account: None,
         }
+    }
+
+    /// Makes this manager handle only the transfers of one Google account: it keeps
+    /// the saved jobs of that account and gives new jobs to it (ACCT-011).
+    #[must_use]
+    pub fn for_account(mut self, id: &str) -> Self {
+        if let Ok(mut g) = self.jobs.lock() {
+            g.retain(|j| j.account_id == id);
+        }
+        self.account = Some(id.to_string());
+        self
+    }
+
+    /// The account this manager works for.
+    #[must_use]
+    pub fn account_id(&self) -> Option<&str> {
+        self.account.as_deref()
+    }
+
+    /// Whether `id` is one of this manager's jobs.
+    #[must_use]
+    pub fn has_job(&self, id: &str) -> bool {
+        self.jobs.lock().is_ok_and(|g| g.iter().any(|j| j.id == id))
     }
 
     /// Called after every saved change (to refresh the UI).
@@ -77,7 +103,10 @@ impl<A: OwnershipApi> OwnershipManager<A> {
     }
 
     /// Adds a job and starts working on it.
-    pub fn add(&self, job: Job) {
+    pub fn add(&self, mut job: Job) {
+        if let Some(a) = &self.account {
+            job.account_id.clone_from(a);
+        }
         let _ = self.files.save(&job);
         if let Ok(mut g) = self.jobs.lock() {
             g.push(job);

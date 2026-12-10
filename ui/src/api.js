@@ -4,14 +4,19 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 export const getState = () => invoke("get_state");
-export const login = () => invoke("login");
-export const logout = () => invoke("logout");
-export const listDriveFolders = (parent) => invoke("list_drive_folders", { parent });
-export const searchDriveFolders = (text) => invoke("search_drive_folders", { text });
-export const resolveDriveFolder = (query) => invoke("resolve_drive_folder", { query });
+// Accounts (v0.3.0): "Add account" signs in another Google account (the first sign-in
+// is the same call); Disconnect takes one account off this computer.
+export const login = () => invoke("add_account");
+export const addAccount = login;
+export const disconnectAccount = (account) => invoke("disconnect_account", { account });
+export const removeAccount = (account) => invoke("remove_account", { account });
+export const openLegal = (which) => invoke("open_legal", { which });
+export const listDriveFolders = (account, parent) => invoke("list_drive_folders", { account, parent });
+export const searchDriveFolders = (account, text) => invoke("search_drive_folders", { account, text });
+export const resolveDriveFolder = (account, query) => invoke("resolve_drive_folder", { account, query });
 export const pickLocalFolder = () => invoke("pick_folder");
 export const pickRecoveryFolder = () => invoke("pick_folder");
-export const addPair = (remoteId, localPath) => invoke("add_pair", { remoteId, localPath });
+export const addPair = (account, remoteId, localPath) => invoke("add_pair", { account, remoteId, localPath });
 export const togglePair = (id) => invoke("toggle_pair", { id });
 export const removePair = (id) => invoke("remove_pair", { id });
 export const relocateLocal = (id, localPath) => invoke("relocate_local", { id, localPath });
@@ -29,11 +34,11 @@ export const resolveConflict = (id, choice) => invoke("resolve_conflict", { id, 
 export const resolveAllConflicts = (choice) => invoke("resolve_all_conflicts", { choice });
 export const revealConflictFile = (id, which) => invoke("reveal_conflict_file", { id, which });
 export const getOwnership = () => invoke("get_ownership");
-export const listIncoming = () => invoke("list_incoming");
-export const startTransfer = (folderId, email, scope) => invoke("start_transfer", { folderId, email, scope });
-export const acceptTransfer = (folderId, scope, from) => invoke("accept_transfer", { folderId, scope, from });
+export const listIncoming = (account) => invoke("list_incoming", { account });
+export const startTransfer = (account, folderId, email, scope) => invoke("start_transfer", { account, folderId, email, scope });
+export const acceptTransfer = (account, folderId, scope, from) => invoke("accept_transfer", { account, folderId, scope, from });
 export const ownershipJobAction = (id, action) => invoke("ownership_job_action", { id, action });
 export const setPaused = (paused) => invoke("set_paused", { paused });
-export const getAccount = () => invoke("get_account");
-export const openDrive = (folderId = null) => invoke("open_drive", { folderId });
-export const openStorage = () => invoke("open_storage");
+export const getAccount = (account) => invoke("get_account", { account });
+export const openDrive = (folderId = null, account = null) => invoke("open_drive", { folderId, account });
+export const openStorage = (account = null) => invoke("open_storage", { account });

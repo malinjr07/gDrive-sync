@@ -3,6 +3,7 @@
 //! and a small Google Drive v3 REST client that implements
 //! [`gds_core::remote::Remote`].
 
+pub mod accounts;
 pub mod auth;
 pub mod client;
 mod error;
