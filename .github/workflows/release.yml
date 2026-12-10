@@ -68,7 +68,12 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-assets
-          find target/release/bundle -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.exe' -o -name '*.msi' \) -exec cp -v {} release-assets/ \;
+          for ext in deb rpm exe msi; do
+            file=$(find target/release/bundle -type f -name "*.${ext}" | head -n 1)
+            if [ -n "$file" ]; then
+              cp -v "$file" "release-assets/GD-Sync.${ext}"
+            fi
+          done
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "tauri": "tauri",
+    "posttauri": "node scripts/stage-bundles.mjs",
     "test": "vitest run",
     "test:report": "vitest run --reporter=default --reporter=junit --outputFile.junit=test-reports/ui-junit.xml",
     "lint": "eslint ui ui-isolation"
