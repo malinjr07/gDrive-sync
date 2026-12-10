@@ -311,3 +311,14 @@ hr { border: none; border-top: 1px solid var(--line); margin: 20px 0; }
 .acct-chip { display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 10px; background: var(--card); font-size: 12px; font-weight: 400; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
 .acct-chip.off { opacity: 0.6; text-decoration: line-through; }
 #own-account-row { margin-bottom: 8px; }
+
+/* Sync exceptions (v0.4.0) */
+#ex-dialog .dlg { max-width: 560px; }
+.ex-list { list-style: none; margin: 8px 0 12px; padding: 0; max-height: 240px; overflow: auto; }
+.ex-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); }
+.ex-row:first-child { border-top: 0; }
+.ex-kind { flex: none; min-width: 52px; padding: 1px 8px; border-radius: 10px; background: var(--card); font-size: 12px; text-align: center; }
+.ex-value { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; font-size: 13px; }
+#ex-error:not(:empty) { margin: 8px 0 0; padding: 8px 12px; border-radius: 10px; background: #fce8e6; color: var(--bad); }
+.ex-form { display: flex; gap: 8px; align-items: center; }
+.ex-form input { flex: 1; min-width: 0; }

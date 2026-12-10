@@ -30,6 +30,7 @@ fn with_pair(local: &Path) -> Config {
         local_path: local.to_path_buf(),
         enabled: true,
         missing: None,
+        excludes: Vec::new(),
     });
     c
 }
@@ -240,6 +241,7 @@ fn acct_005_only_a_disconnected_account_without_folders_can_be_removed() {
         local_path: d.path().join("x"),
         enabled: true,
         missing: None,
+        excludes: Vec::new(),
     };
     c.pairs.push(p);
     assert!(c.remove_account(&id).is_err(), "it still has a folder");

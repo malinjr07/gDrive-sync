@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::exclude::ExcludeRule;
 use crate::fsutil::write_private_atomic;
 use crate::names::Os;
 
@@ -39,6 +40,9 @@ pub struct PairConfig {
     /// Set when one side of the pair disappeared; syncing waits for the user (PAIR-009).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing: Option<Missing>,
+    /// Things this folder pair leaves alone on both sides (sync exceptions, v0.4.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excludes: Vec<ExcludeRule>,
 }
 
 /// Which side of a pair is gone.

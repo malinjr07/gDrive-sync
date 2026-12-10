@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::{self, Clock};
 use crate::config::PairConfig;
+use crate::exclude::Excludes;
 use crate::names::{
     base_name, is_ignored, join_rel, key_of, parent_rel, valid_name, Os, LINK_SUFFIX, PART_SUFFIX,
 };
@@ -431,7 +432,7 @@ type Scan = (
 
 /// Walks the local folder without following symlinks.
 /// Returns entries by key, `.gdlink.html` files by key, and warnings.
-fn scan_local(root: &Path, recovery: &Path, os: Os) -> io::Result<Scan> {
+fn scan_local(root: &Path, recovery: &Path, os: Os, ex: &Excludes) -> io::Result<Scan> {
     let mut local = BTreeMap::new();
     let mut links = BTreeMap::new();
     let mut warns = Vec::new();
@@ -466,11 +467,18 @@ fn scan_local(root: &Path, recovery: &Path, os: Os) -> io::Result<Scan> {
                 continue; // REC-009
             }
             if ft.is_file() && name.to_lowercase().ends_with(LINK_SUFFIX) {
-                links.insert(key_of(&child, os), path);
+                // A link to a Google document is left alone when the document is excluded.
+                let doc = child.get(..child.len().saturating_sub(LINK_SUFFIX.len())).unwrap_or(&child);
+                if !ex.is_excluded(doc, false) {
+                    links.insert(key_of(&child, os), path);
+                }
                 continue;
             }
             if is_ignored(&name) || !(ft.is_dir() || ft.is_file()) {
                 continue;
+            }
+            if ex.is_excluded(&child, ft.is_dir()) {
+                continue; // sync exception (EXC-*): invisible to the engine
             }
             let Ok(md) = ent.metadata() else { continue };
             let mtime = md.modified().unwrap_or(UNIX_EPOCH);
@@ -638,7 +646,8 @@ impl<R: Remote> Syncer<R> {
         if st.last_sync_ms.is_none() {
             return true;
         }
-        let Ok((local, _, _)) = scan_local(&pair.local_path, &self.recovery_root, self.os) else {
+        let ex = Excludes::new(&pair.excludes, self.os);
+        let Ok((local, _, _)) = scan_local(&pair.local_path, &self.recovery_root, self.os, &ex) else {
             return true;
         };
         if local.len() != st.entries.len() {
@@ -685,9 +694,16 @@ impl<R: Remote> Syncer<R> {
             _ => fs::create_dir_all(&pair.local_path)?,
         }
 
+        // Things that were synced before and are excluded now are forgotten, never deleted:
+        // both sides stop looking at them (EXC-006).
+        let ex = Excludes::new(&pair.excludes, self.os);
+        if !ex.is_empty() {
+            st.entries.retain(|_, e| !ex.is_excluded(&e.rel, e.is_dir));
+        }
         let mut run = Run {
             s: self,
             pair,
+            ex: ex.clone(),
             st,
             local: BTreeMap::new(),
             links: BTreeMap::new(),
@@ -695,13 +711,14 @@ impl<R: Remote> Syncer<R> {
             native: BTreeMap::new(),
             res: SyncResult::default(),
             dirty: 0,
+            forgets: 0,
             devs: BTreeMap::new(),
             remote_kids: HashMap::new(),
             state_path,
             jobs: Vec::new(),
         };
         report(self.progress.as_ref(), Progress::of(Stage::Scanning, 0, 0));
-        let (local, links, warns) = scan_local(&pair.local_path, &self.recovery_root, self.os)?;
+        let (local, links, warns) = scan_local(&pair.local_path, &self.recovery_root, self.os, &ex)?;
         run.local = local;
         run.links = links;
         for (rel, msg) in warns {
@@ -725,6 +742,7 @@ impl<R: Remote> Syncer<R> {
 struct Run<'a, R> {
     s: &'a Syncer<R>,
     pair: &'a PairConfig,
+    ex: Excludes,
     st: PairState,
     local: BTreeMap<String, LocalEntry>,
     links: BTreeMap<String, PathBuf>,
@@ -732,6 +750,8 @@ struct Run<'a, R> {
     native: BTreeMap<String, RemoteEntry>,
     res: SyncResult,
     dirty: usize,
+    /// Entries forgotten ahead of a deletion in this run (see `forget_now`).
+    forgets: usize,
     devs: BTreeMap<String, DeviceSeen>,
     remote_kids: HashMap<String, i64>,
     state_path: PathBuf,
@@ -775,6 +795,23 @@ impl<R: Remote> Run<'_, R> {
             DateTime::<Utc>::from(self.s.clock.now()).to_rfc3339_opts(SecondsFormat::Secs, true),
         );
         p
+    }
+
+    /// Forgets `k` and writes the state file *before* a deletion is carried out (SYNC-040).
+    ///
+    /// If the app stops between the two steps, the next run finds the file on one side only and
+    /// treats it as new (it is copied or downloaded again). The other order is unsafe: a state
+    /// file that still lists a deleted file makes a later run think "known file, missing here"
+    /// and trash a copy that was restored on Drive in the meantime.
+    /// In a mass deletion the file is written every 10th item, so it stays fast.
+    fn forget_now(&mut self, k: &str) -> Option<StateEntry> {
+        let old = self.st.entries.remove(k);
+        self.forgets += 1;
+        if self.forgets <= 50 || self.forgets % 10 == 0 {
+            self.dirty = 0;
+            let _ = self.st.save(&self.state_path);
+        }
+        old
     }
 
     fn save_soon(&mut self) {
@@ -834,6 +871,13 @@ impl<R: Remote> Run<'_, R> {
                         continue;
                     }
                     let child = join_rel(&rel, &f.name);
+                    if self.ex.is_excluded(&child, f.is_folder()) {
+                        // Left alone, but it still counts as something inside the folder, so
+                        // the folder is never trashed while it holds excluded items.
+                        let pk = key_of(&rel, os);
+                        *self.remote_kids.entry(pk).or_insert(0) += 1;
+                        continue;
+                    }
                     if !valid_name(&f.name, os) {
                         self.warn(
                             &child,
@@ -1159,7 +1203,7 @@ impl<R: Remote> Run<'_, R> {
                 let Some(l) = self.local.get(k).cloned() else {
                     continue;
                 };
-                self.st.entries.remove(k);
+                let _ = self.forget_now(k);
                 if fs::remove_dir(self.abs(&l.rel)).is_ok() {
                     self.local.remove(k);
                 } else if let Err(e) = self.ensure_remote_dir(&l.rel).await {
@@ -1184,6 +1228,7 @@ impl<R: Remote> Run<'_, R> {
                     );
                     continue;
                 }
+                let old = self.forget_now(k);
                 match self.s.remote.trash(&re.file.id, Some(&re.parent)).await {
                     Ok(()) => {
                         self.res.trashed_remote += 1;
@@ -1193,12 +1238,16 @@ impl<R: Remote> Run<'_, R> {
                             Some(self.s.device_name.clone()),
                             Some("folder deleted on this device".into()),
                         );
-                        self.st.entries.remove(k);
                         self.remote.remove(k);
                         let pk = self.key(parent_rel(&re.rel));
                         *self.remote_kids.entry(pk).or_insert(0) -= 1;
                     }
-                    Err(e) => self.fail(&re.rel, e),
+                    Err(e) => {
+                        if let Some(old) = old {
+                            self.st.entries.insert(k.to_string(), old);
+                        }
+                        self.fail(&re.rel, e);
+                    }
                 }
             }
         }
@@ -1294,12 +1343,17 @@ impl<R: Remote> Run<'_, R> {
                 }
                 // Deleted on Drive and unchanged here: keep a copy in recovery (SYNC-010).
                 let me = self.s.device_name.clone();
+                let old = self.forget_now(k);
                 match self.recover_local(&l, &me, l.mtime, "deleted on Drive") {
                     Ok(_) => {
-                        self.st.entries.remove(k);
                         self.local.remove(k);
                     }
-                    Err(err) => self.fail(&l.rel, err),
+                    Err(err) => {
+                        if let Some(old) = old {
+                            self.st.entries.insert(k.to_string(), old);
+                        }
+                        self.fail(&l.rel, err);
+                    }
                 }
             }
             (None, Some(re)) => {
@@ -1313,6 +1367,7 @@ impl<R: Remote> Run<'_, R> {
                     return;
                 }
                 // Deleted here and unchanged on Drive: Drive trash (SYNC-009).
+                let old = self.forget_now(k);
                 match self.s.remote.trash(&re.file.id, Some(&re.parent)).await {
                     Ok(()) => {
                         self.res.trashed_remote += 1;
@@ -1322,12 +1377,16 @@ impl<R: Remote> Run<'_, R> {
                             Some(self.s.device_name.clone()),
                             Some("deleted on this device".into()),
                         );
-                        self.st.entries.remove(k);
                         self.remote.remove(k);
                         let pk = self.key(parent_rel(&re.rel));
                         *self.remote_kids.entry(pk).or_insert(0) -= 1;
                     }
-                    Err(err) => self.fail(&re.rel, err),
+                    Err(err) => {
+                        if let Some(old) = old {
+                            self.st.entries.insert(k.to_string(), old);
+                        }
+                        self.fail(&re.rel, err);
+                    }
                 }
             }
             (None, None) => {

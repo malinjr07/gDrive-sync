@@ -22,6 +22,9 @@ JavaScript.
   stops instead of deleting everything on the other side.
 - **Google Docs, Sheets and Slides** appear as small `.gdlink.html` files that open the document.
 
+- **Sync exceptions (v0.4.0).** Per folder, leave out a folder, a file, a file type or a name
+  (like `node_modules`). Excluded items are not downloaded, not uploaded and never deleted, on
+  either side; changing a rule syncs right away.
 - **Several Google accounts at once (v0.3.0).** Add up to 10 accounts from the account menu (your
   picture, top right). Each account syncs its own folders at the same time; if one is signed out,
   only its folders wait. Disconnect removes an account's sign-in but never touches your files, and

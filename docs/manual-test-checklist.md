@@ -68,3 +68,17 @@ Use two personal Google accounts, both added as test users while the app is in T
 4. Disconnect B in the menu: B's folders stay listed and paused; no files change. Add B again: they resume.
 5. Upgrade a 0.2.0 install: it opens signed in, with one account owning all folders and transfers.
 6. The menu shows your picture; Privacy policy and Terms of service open in the browser. Quit works from Settings and the tray.
+
+## Sync exceptions (0.4.0)
+
+1. Mirror a folder that has `Drafts/`, `a.tmp`, `notes.txt` and `src/node_modules/x.js` on this computer,
+   and put `cloud.tmp` and `Drafts/c.txt` on Drive. Open *Exceptions* and add: Folder `Drafts` and File `notes.txt`
+   (both picked with the Choose button), Type `tmp` and Name `node_modules` (typed).
+   Try picking a folder outside the mirrored folder and the mirrored folder itself: a red message appears and nothing is added. A sync starts at once.
+2. Drive gets `notes.txt` but none of the excluded local items. This computer does not get `cloud.tmp`
+   or `Drafts/c.txt`. Nothing was deleted anywhere.
+3. Edit `a.tmp` locally and `Drafts/c.txt` on Drive: neither change travels.
+4. Remove the `tmp` rule: `a.tmp` uploads and `cloud.tmp` downloads within one sync.
+5. Add a rule for something already synced (a file in Drive and here): both copies stay.
+6. Delete a local folder whose Drive twin holds an excluded file: the Drive folder and that file stay.
+

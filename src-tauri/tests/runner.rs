@@ -91,6 +91,7 @@ async fn perf_001_idle_cycle_does_not_list_drive() {
         local_path: dir.path().join("mirror"),
         enabled: true,
         missing: None,
+        excludes: Vec::new(),
     });
     cfg.save(&data).unwrap();
     let fake = FakeRemote::new();
@@ -132,6 +133,7 @@ async fn perf_007_progress_drives_ui_refresh_and_clears_after_run() {
         local_path: dir.path().join("mirror"),
         enabled: true,
         missing: None,
+        excludes: Vec::new(),
     });
     cfg.save(&data).unwrap();
     let fake = FakeRemote::new();
@@ -242,6 +244,7 @@ fn one_pair(dir: &std::path::Path) -> std::path::PathBuf {
         local_path: dir.join("mirror"),
         enabled: true,
         missing: None,
+        excludes: Vec::new(),
     });
     cfg.save(&data).unwrap();
     data
@@ -342,6 +345,7 @@ async fn pair_013_drive_path_is_shown_and_follows_moves() {
         local_path: dir.path().join("mirror"),
         enabled: true,
         missing: None,
+        excludes: Vec::new(),
     });
     cfg.save(&data).unwrap();
     let remote = WithChanges {

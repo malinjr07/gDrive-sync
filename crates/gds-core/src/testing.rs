@@ -331,6 +331,12 @@ impl FakeRemote {
         }
     }
 
+    /// Restores an item from the trash by ID, as "Restore" on the Drive website does: same ID,
+    /// same content, same modification time.
+    pub fn untrash_id(&self, id: &str) {
+        self.inner.lock().unwrap().files.get_mut(id).expect("no such id").trashed = false;
+    }
+
     /// Restores the root folder from the trash.
     pub fn untrash_root(&self) {
         self.inner.lock().unwrap().files.get_mut(ROOT).unwrap().trashed = false;

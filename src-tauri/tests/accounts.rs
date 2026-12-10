@@ -71,6 +71,7 @@ fn pair(id: &str, account: &str, local: &Path) -> PairConfig {
         local_path: local.to_path_buf(),
         enabled: true,
         missing: None,
+        excludes: Vec::new(),
     }
 }
 

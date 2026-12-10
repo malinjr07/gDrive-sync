@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use gds_core::config::{overlaps, random_id, same_path, validate_settings, Config, PairConfig};
+use gds_core::exclude::{add_rule, ExcludeKind, ExcludeRule};
 use gds_core::names::Os;
 use gds_core::remote::Remote;
 use gds_core::state::PairState;
@@ -99,6 +100,7 @@ pub async fn add_pair<R: Remote>(
         local_path: local.to_path_buf(),
         enabled: true,
         missing: None,
+        excludes: Vec::new(),
     };
     cfg.pairs.push(pair.clone());
     Ok(pair)
@@ -206,6 +208,59 @@ pub fn toggle_pair(cfg: &mut Config, id: &str) -> Result<bool, String> {
         .ok_or("No such folder pair.")?;
     p.enabled = !p.enabled;
     Ok(p.enabled)
+}
+
+/// Turns a folder or file picked on this computer into the path an exception stores:
+/// relative to the pair's local folder, with `/`. Anything outside that folder, or the
+/// folder itself, is refused with a message for the user.
+pub fn exclude_path_in_pair(local_root: &Path, picked: &Path) -> Result<String, String> {
+    // Resolve links and `..` on both sides, so a link inside the folder cannot point out of it.
+    let root = fs::canonicalize(local_root).unwrap_or_else(|_| local_root.to_path_buf());
+    let picked = fs::canonicalize(picked).map_err(|_| "That item could not be found.".to_string())?;
+    let rel = picked.strip_prefix(&root).map_err(|_| {
+        format!(
+            "That is outside the mirrored folder. Pick something inside {}.",
+            local_root.display()
+        )
+    })?;
+    if rel.as_os_str().is_empty() {
+        return Err("That is the mirrored folder itself. Pick something inside it.".into());
+    }
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        let s = c.as_os_str().to_str().ok_or("That name has characters that cannot be used.")?;
+        parts.push(s.to_string());
+    }
+    Ok(parts.join("/"))
+}
+
+/// Adds a sync exception to a pair. Returns whether the list changed (a repeat is not an error).
+pub fn add_exclude(cfg: &mut Config, id: &str, kind: ExcludeKind, value: &str, os: Os) -> Result<bool, String> {
+    let p = cfg
+        .pairs
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or("No such folder pair.")?;
+    let rule = ExcludeRule::parse(kind, value, p.local_path.to_str())?;
+    add_rule(&mut p.excludes, rule, os)
+}
+
+/// Removes a sync exception from a pair. Returns whether it was there.
+pub fn remove_exclude(cfg: &mut Config, id: &str, kind: ExcludeKind, value: &str, os: Os) -> Result<bool, String> {
+    let p = cfg
+        .pairs
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or("No such folder pair.")?;
+    // Compared the way matching compares, so the list the UI shows always works.
+    let want = ExcludeRule::parse(kind, value, p.local_path.to_str())?;
+    let before = p.excludes.len();
+    let fold = |r: &ExcludeRule| match r.kind {
+        ExcludeKind::Folder | ExcludeKind::File => gds_core::names::key_of(&r.value, os),
+        ExcludeKind::Extension | ExcludeKind::Name => r.value.to_lowercase(),
+    };
+    p.excludes.retain(|r| !(r.kind == want.kind && fold(r) == fold(&want)));
+    Ok(p.excludes.len() != before)
 }
 
 /// Validates and applies the settings form. On error nothing changes.

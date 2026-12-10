@@ -224,6 +224,7 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | SEC-023 | Secret scanning: no client secrets, tokens or keys committed to the repo | A08, CWE-798 | static | `gitleaks` in CI (optional) |
 | SEC-024 | Single instance: a second launch focuses the first, so two engines never sync the same folder at once | CWE-362 race | manual | checklist |
 | SEC-025 | Threat model document exists and is reviewed per release | TCASVS V1 | manual | `docs/threat-model.md` |
+| SEC-026 | The isolation hook allows exactly the commands the app registers (a command missing from the list is silently dropped, so its button waits forever) | CWE-754 | static | `src-tauri/tests/security_config.rs` (sec_014) |
 
 ## 8b. OAuth client configuration (no setup screen)
 
@@ -335,3 +336,37 @@ after 7 days).
 | ACC-007 | Account menu: picture, other accounts, Add account, Disconnect, legal links; Quit in Settings; no Sync now in the popup; account chips and selectors | ui | ui.test.js (UI-030) |
 | ACC-008 | IPC commands pass the account ID | ui | api.test.js |
 | ACC-009 | End to end with two real accounts, see the checklist | manual | checklist |
+
+### Sync exceptions (0.4.0)
+
+| ID | Test | Level | Where |
+|---|---|---|---|
+| EXC-001 | Rule parsing cleans and validates folder, file, extension and name values (slashes, `*.`, `..`, empty, too long) | unit | `gds-core/tests/exclude.rs` |
+| EXC-002 | An absolute path inside the pair's local folder becomes a relative path | unit | `gds-core/tests/exclude.rs` |
+| EXC-003 | Matching: folder rules cover everything inside and not look-alike prefixes; extensions at any depth, any case; names for files and folders; file rules exact | unit | `gds-core/tests/exclude.rs` |
+| EXC-004 | Path rules follow the computer's letter-case rules | unit | `gds-core/tests/exclude.rs` |
+| EXC-005 | Duplicate rules are not added twice; at most 200 rules | unit | `gds-core/tests/exclude.rs` |
+| EXC-010 | Excluded local items are not uploaded, excluded Drive items are not downloaded or created locally, nothing excluded is touched | integration | `gds-core/tests/exclude.rs` |
+| EXC-011 | Editing an excluded file does not sync it | integration | `gds-core/tests/exclude.rs` |
+| EXC-012 | Excluding something already synced deletes nothing on either side, stops safety-stop false alarms and later edits do not travel | integration | `gds-core/tests/exclude.rs` |
+| EXC-013 | Removing a rule syncs the held-back items in both directions | integration | `gds-core/tests/exclude.rs` |
+| EXC-014 | A Drive folder holding only excluded items is not trashed when the local folder is deleted | integration | `gds-core/tests/exclude.rs` |
+| EXC-015 | The cheap "did anything change locally" check ignores excluded files | integration | `gds-core/tests/exclude.rs` |
+| EXC-020 | add/remove rule commands, repeat is not an error | unit | `src-tauri/tests/excludes.rs` |
+| EXC-021 | Bad input or an unknown pair changes nothing | unit | `src-tauri/tests/excludes.rs` |
+| EXC-022 | Settings with rules round-trip; 0.3 settings without rules load | unit | `src-tauri/tests/excludes.rs` |
+| EXC-023 | A picked item must be inside the mirrored folder: inside works (relative `/` path), outside, a look-alike sibling, a parent, the folder itself and a missing item are refused with a message | unit | `src-tauri/tests/excludes.rs` |
+| EXC-024 | A link inside the folder that points outside is refused | unit | `src-tauri/tests/excludes.rs` |
+| EXC-030 | Exceptions dialog: list, folders and files are picked (not typed), cancelling changes nothing, an outside pick shows an alert and adds nothing, file types/names typed, remove, Done closes | ui | ui.test.js (UI-040) |
+| EXC-031 | IPC names and argument keys for add/remove | ui | api.test.js |
+| EXC-040 | End to end with a real Drive folder, see the checklist | manual | checklist |
+
+### Deletions and restores (0.4.1)
+
+| ID | Test | Level | Where |
+|---|---|---|---|
+| SYNC-040 | A local deletion is saved in the state file before the Drive copy is trashed (checked at every trash event) | integration | `gds-core/tests/restore.rs` |
+| SYNC-041 | A deletion on Drive is saved in the state file before the local copy is moved to recovery | integration | `gds-core/tests/restore.rs` |
+| SYNC-042 | A file deleted here, trashed on Drive and then restored there is downloaded again, not trashed, and stays | integration | `gds-core/tests/restore.rs` |
+| SYNC-043 | A file trashed on Drive (copy moved to recovery) and then restored there comes back here | integration | `gds-core/tests/restore.rs` |
+

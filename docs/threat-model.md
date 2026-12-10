@@ -43,3 +43,10 @@ Method: STRIDE over the data flows below. Review on every release (SEC-025).
 - **Quota.** Per-account and shared budgets keep several accounts from exhausting Google's limits.
 - **Profile picture.** Fetched by Rust only from `googleusercontent.com` over https, without the token, size-capped and handed to the UI as a `data:` URL, so the CSP stays `img-src 'self' data:`.
 - **Legal links.** Opened only if they are https URLs.
+
+## Added in 0.4.0 (sync exceptions)
+
+- **Exceptions never delete.** Excluded items are invisible to the engine on both sides, so no rule can cause a delete, trash or recovery move. Excluding already-synced items only forgets their saved state.
+- **Rules are data, not patterns.** Only exact paths, extensions and names are matched (no globs or regular expressions), values are length-limited, cleaned and checked for `..`, so a rule cannot reach outside the mirrored folder.
+- **Trash protection.** A Drive folder that holds excluded items counts as non-empty and is not trashed when its local twin disappears.
+

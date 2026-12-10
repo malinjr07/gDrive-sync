@@ -150,3 +150,32 @@ fn auth_010_sign_in_uses_system_browser() {
         );
     }
 }
+
+/// Every command the app registers must pass the isolation hook, and the hook must not
+/// allow commands that do not exist. A command missing here is silently dropped, so its
+/// button would wait forever.
+#[test]
+fn sec_014_isolation_allow_list_matches_the_registered_commands() {
+    let lib = fs::read_to_string(root().join("src/lib.rs")).unwrap();
+    let mut registered: Vec<String> = lib
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("commands::"))
+        .map(|l| l.trim_end_matches(',').to_string())
+        .collect();
+    registered.sort();
+    registered.dedup();
+    assert!(registered.len() > 20, "found the handler list: {registered:?}");
+
+    let hook = fs::read_to_string(root().join("../ui-isolation/index.js")).unwrap();
+    let start = hook.find("new Set([").expect("ALLOWED list") + "new Set([".len();
+    let end = start + hook[start..].find("])").unwrap();
+    let mut allowed: Vec<String> = hook[start..end]
+        .split('"')
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 1)
+        .map(|(_, s)| s.to_string())
+        .collect();
+    allowed.sort();
+    allowed.dedup();
+    assert_eq!(registered, allowed);
+}

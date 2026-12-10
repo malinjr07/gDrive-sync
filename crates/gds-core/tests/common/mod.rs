@@ -57,6 +57,7 @@ impl Env {
             local_path: local,
             enabled: true,
             missing: None,
+            excludes: Vec::new(),
         };
         let syncer = Syncer {
             remote: remote.clone(),

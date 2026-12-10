@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use gds_core::clock;
 use gds_core::config::{Config, PairConfig};
+use gds_core::exclude::ExcludeKind;
 use gds_core::names::Os;
 use gds_core::remote::{Remote, RemoteFile};
 use gds_drive::links::parse_folder_link;
@@ -344,6 +345,41 @@ pub async fn pick_folder(app: AppHandle) -> CmdResult<Option<String>> {
         .map(|p| p.display().to_string()))
 }
 
+/// Lets the user pick a folder or file to leave out. Returns its
+/// path inside the pair's folder, or `None` if the picker was cancelled. Anything outside the
+/// pair's folder is refused with a message (EXC-023).
+#[tauri::command]
+pub async fn pick_exclude(app: AppHandle, state: State<'_, AppState>, id: String, kind: ExcludeKind) -> CmdResult<Option<String>> {
+    let local = {
+        let cfg = state.cfg.lock().await;
+        cfg.pairs
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.local_path.clone())
+            .ok_or("No such folder pair.")?
+    };
+    eprintln!("pick_exclude: opening the {kind:?} picker for pair {id}");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Opened exactly like the folder picker of "Add folder", which is known to work here:
+    // no parent window and no start folder (both made the picker never appear on Linux).
+    let builder = app.dialog().file();
+    match kind {
+        ExcludeKind::Folder => builder.pick_folder(move |p| {
+            let _ = tx.send(p);
+        }),
+        ExcludeKind::File => builder.pick_file(move |p| {
+            let _ = tx.send(p);
+        }),
+        _ => return Err("Only folders and files are picked.".into()),
+    }
+    let picked = rx.await.map_err(|e| e.to_string())?.and_then(|p| p.into_path().ok());
+    eprintln!("pick_exclude: the picker returned {picked:?}");
+    let Some(picked) = picked else {
+        return Ok(None);
+    };
+    service::exclude_path_in_pair(&local, &picked).map(Some)
+}
+
 /// Starts mirroring a Drive folder to a local folder.
 #[tauri::command]
 pub async fn add_pair(
@@ -388,6 +424,36 @@ pub async fn toggle_pair(state: State<'_, AppState>, id: String) -> CmdResult<bo
     drop(cfg);
     state.hub.sync_now();
     Ok(on)
+}
+
+/// Adds a sync exception (folder, file, extension or name) to a pair and syncs right away.
+#[tauri::command]
+pub async fn add_exclude(state: State<'_, AppState>, id: String, kind: ExcludeKind, value: String) -> CmdResult<()> {
+    let mut cfg = state.cfg.lock().await;
+    let mut draft = cfg.clone();
+    let changed = service::add_exclude(&mut draft, &id, kind, &value, Os::current())?;
+    if changed {
+        save(&state, &draft).await?;
+        *cfg = draft;
+        drop(cfg);
+        state.hub.sync_now();
+    }
+    Ok(())
+}
+
+/// Removes a sync exception from a pair and syncs right away, so what it held back now travels.
+#[tauri::command]
+pub async fn remove_exclude(state: State<'_, AppState>, id: String, kind: ExcludeKind, value: String) -> CmdResult<()> {
+    let mut cfg = state.cfg.lock().await;
+    let mut draft = cfg.clone();
+    let changed = service::remove_exclude(&mut draft, &id, kind, &value, Os::current())?;
+    if changed {
+        save(&state, &draft).await?;
+        *cfg = draft;
+        drop(cfg);
+        state.hub.sync_now();
+    }
+    Ok(())
 }
 
 /// Stops mirroring a pair (files are kept).

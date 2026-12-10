@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.4.1 (2026-12-10)
+
+### Fixed
+
+- **Files restored on Google Drive were trashed again.** Deletions are now written to the saved sync
+  state *before* they are carried out (it used to be saved every 25 changes and at the end of a run).
+  If GD Sync was stopped or restarted in the middle of a run, the saved state still listed files that
+  had already been removed. After you restored them on Drive, the next run took them for "known file,
+  deleted on this computer" and moved the restored copy back to the Drive trash. Now a file that is
+  missing on one side and not in the saved state is treated as new and downloaded or uploaded.
+- Files you restore on Drive ("Restore" in the trash) are downloaded again, and stay.
+
+## 0.4.0 (2026-12-10)
+
+### Fixed
+
+- **Commands were silently blocked.** The security hook between the window and the app only knew the 0.2
+  commands, so Add account, Disconnect, Privacy policy / Terms and the new exception pickers did nothing
+  (their buttons waited forever). The list now matches the app's commands, and a test keeps it that way.
+
+### New: sync exceptions
+
+- **Leave things out of a mirrored folder.** Every folder card has an *Exceptions* button. Add a rule for
+  a **folder** or a **file** (you pick it with the usual picker; picking
+  anything outside the mirrored folder shows a warning and adds nothing), a **file type**
+  (`tmp`, `psd`: any folder) or a **name anywhere** (`node_modules`, `Thumbs.db`: files or folders).
+- **Both sides are left alone.** An excluded item is not downloaded from Drive, not uploaded from this
+  computer, and never deleted or moved to recovery on either side.
+- **Syncs right away.** Adding or removing a rule starts a sync at once. Removing a rule brings the
+  items it held back into sync (the usual merge: missing items are copied, nothing is deleted).
+- **Safe for what was already synced.** Excluding something that is already mirrored just stops
+  syncing it: both copies stay where they are. A Drive folder that still holds excluded items is never
+  trashed when its local copy is deleted.
+- Rules belong to one folder pair, are kept in `config.json`, and are limited to 200 per folder.
+  Names and file types ignore letter case; paths follow your computer's rules (case-insensitive on
+  Windows and macOS).
+- Upgrading from 0.3 needs nothing: existing folders simply have no exceptions.
+
 ## 0.3.0 (2026-12-10)
 
 ### New: several Google accounts at once

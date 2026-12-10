@@ -38,6 +38,8 @@ function fakeApi(state) {
     addPair: vi.fn(async () => ({})),
     togglePair: vi.fn(async () => {}),
     removePair: vi.fn(async () => {}),
+    addExclude: vi.fn(async () => {}),
+    removeExclude: vi.fn(async () => {}),
     syncNow: vi.fn(async () => {}),
     saveSettings: vi.fn(async () => {}),
     setAutostart: vi.fn(async () => {}),
@@ -157,6 +159,117 @@ describe("UI-030 several accounts (0.3.0)", () => {
     await click("#open-settings");
     await click("#quit");
     expect(api.quit).toHaveBeenCalled();
+  });
+});
+
+describe("UI-040 sync exceptions (0.4.0)", () => {
+  const withRules = (rules) => baseState({ pairs: [pair({ excludes: rules })] });
+
+  it("shows the rules of a folder; file types are typed and added", async () => {
+    let s = withRules([{ kind: "name", value: "node_modules" }]);
+    const api = fakeApi(() => s);
+    api.addExclude.mockImplementation(async (id, kind, value) => {
+      s = withRules([{ kind: "name", value: "node_modules" }, { kind, value }]);
+    });
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    expect($('.pair [data-action="exceptions"]').textContent).toBe("Exceptions (1)");
+    await click('.pair [data-action="exceptions"]');
+    expect(visible("#ex-dialog")).toBe(true);
+    expect($("#ex-list").textContent).toContain("node_modules");
+    $("#ex-kind").value = "extension";
+    $("#ex-kind").dispatchEvent(new Event("change"));
+    expect(visible("#ex-value")).toBe(true);
+    expect(visible("#ex-pick")).toBe(false);
+    type("#ex-value", "tmp");
+    await click("#ex-add");
+    expect(api.addExclude).toHaveBeenCalledWith("p1", "extension", "tmp");
+    expect(root.querySelectorAll("#ex-list .ex-row").length).toBe(2);
+    expect($("#ex-value").value).toBe("");
+  });
+
+  it("folders and files are picked, not typed", async () => {
+    let s = withRules([]);
+    const api = fakeApi(() => s);
+    api.pickExclude = vi.fn(async (id, kind) => (kind === "folder" ? "Work/Drafts" : "Work/notes.txt"));
+    api.addExclude.mockImplementation(async (id, kind, value) => {
+      s = withRules([{ kind, value }]);
+    });
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click('.pair [data-action="exceptions"]');
+    // The first kind is "A folder": a Choose button, no text box.
+    expect(visible("#ex-pick")).toBe(true);
+    expect($("#ex-pick").textContent).toBe("Choose folder…");
+    expect(visible("#ex-value")).toBe(false);
+    expect(visible("#ex-add")).toBe(false);
+    await click("#ex-pick");
+    expect(api.pickExclude).toHaveBeenLastCalledWith("p1", "folder");
+    expect(api.addExclude).toHaveBeenLastCalledWith("p1", "folder", "Work/Drafts");
+    expect($("#ex-list").textContent).toContain("Work/Drafts");
+    $("#ex-kind").value = "file";
+    $("#ex-kind").dispatchEvent(new Event("change"));
+    expect($("#ex-pick").textContent).toBe("Choose file…");
+    await click("#ex-pick");
+    expect(api.pickExclude).toHaveBeenLastCalledWith("p1", "file");
+    expect(api.addExclude).toHaveBeenLastCalledWith("p1", "file", "Work/notes.txt");
+  });
+
+  it("cancelling the picker changes nothing", async () => {
+    const api = fakeApi(() => withRules([]));
+    api.pickExclude = vi.fn(async () => null);
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click('.pair [data-action="exceptions"]');
+    await click("#ex-pick");
+    expect(api.addExclude).not.toHaveBeenCalled();
+    expect($("#ex-error").textContent).toBe("");
+  });
+
+  it("alerts when the picked item is outside the mirrored folder, and adds nothing", async () => {
+    const api = fakeApi(() => withRules([]));
+    api.pickExclude = vi.fn(async () => {
+      throw new Error("That is outside the mirrored folder. Pick something inside /home/u/Clients.");
+    });
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click('.pair [data-action="exceptions"]');
+    await click("#ex-pick");
+    expect($("#ex-error").getAttribute("role")).toBe("alert");
+    expect($("#ex-error").textContent).toContain("outside the mirrored folder");
+    expect(api.addExclude).not.toHaveBeenCalled();
+    expect(visible("#ex-dialog")).toBe(true);
+    expect($("#ex-pick").disabled).toBe(false); // the user can try again
+  });
+
+  it("removes a rule", async () => {
+    let s = withRules([{ kind: "name", value: "node_modules" }]);
+    const api = fakeApi(() => s);
+    api.removeExclude.mockImplementation(async () => {
+      s = withRules([]);
+    });
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click('.pair [data-action="exceptions"]');
+    await click('#ex-list [data-action="ex-remove"]');
+    expect(api.removeExclude).toHaveBeenCalledWith("p1", "name", "node_modules");
+    expect($("#ex-list").textContent).toContain("Nothing is left out yet.");
+  });
+
+  it("shows the server's message when a typed rule is refused, and Done closes", async () => {
+    const api = fakeApi(() => withRules([]));
+    api.addExclude.mockRejectedValueOnce(new Error("An extension is only letters and digits."));
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click('.pair [data-action="exceptions"]');
+    $("#ex-kind").value = "extension";
+    $("#ex-kind").dispatchEvent(new Event("change"));
+    type("#ex-value", "a/b");
+    await click("#ex-add");
+    expect($("#ex-error").textContent).toContain("only letters and digits");
+    expect(visible("#ex-dialog")).toBe(true);
+    await click("#ex-close");
+    expect(visible("#ex-dialog")).toBe(false);
   });
 });
 

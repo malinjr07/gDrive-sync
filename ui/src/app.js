@@ -1,6 +1,13 @@
 // GD Sync settings window. Every piece of text from Drive, the file system or
 // Rust is inserted with textContent, never as HTML (SEC-007).
 
+const EXCLUDE_KINDS = [
+  { value: "folder", label: "A folder", short: "Folder", pick: "Choose folder…", hint: "Choose a folder inside the mirrored folder. Everything in it is left out." },
+  { value: "file", label: "A file", short: "File", pick: "Choose file…", hint: "Choose one file inside the mirrored folder." },
+  { value: "extension", label: "A file type", short: "Type", placeholder: "tmp", hint: "Every file ending like this, in any folder: tmp, psd, log." },
+  { value: "name", label: "A name anywhere", short: "Name", placeholder: "node_modules", hint: "Every file or folder with exactly this name, in any folder: node_modules, Thumbs.db." },
+];
+
 const STATE_LABELS = {
   idle: "Up to date",
   syncing: "Syncing…",
@@ -516,6 +523,131 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     el("div", { class: "dlg" }, choiceTitle, choiceBody, choiceError, choiceButtons),
   );
 
+  // Sync exceptions (v0.4.0): what a folder leaves alone, on both sides.
+  const exTitle = el("h2", { id: "ex-title", class: "dlg-title" });
+  const exIntro = el("p", { class: "muted" });
+  const exList = el("ul", { id: "ex-list", class: "ex-list", "aria-label": "Exceptions" });
+  const exKind = el("select", { id: "ex-kind", "aria-label": "What to leave out" },
+    ...EXCLUDE_KINDS.map((k) => el("option", { value: k.value, text: k.label })));
+  const exValue = el("input", { id: "ex-value", type: "text", autocomplete: "off", spellcheck: "false", "aria-label": "What to leave out" });
+  const exError = el("p", { id: "ex-error", class: "err", role: "alert" });
+  const exAdd = el("button", { id: "ex-add", class: "btn primary", type: "button" }, "Add");
+  const exPick = el("button", { id: "ex-pick", class: "btn primary", type: "button" }, "Choose folder…");
+  const exHint = el("p", { id: "ex-hint", class: "hint" });
+  const exDialog = el(
+    "div",
+    { id: "ex-dialog", class: "modal", role: "dialog", "aria-modal": "true", "aria-labelledby": "ex-title", hidden: true },
+    el(
+      "div",
+      { class: "dlg" },
+      exTitle,
+      exIntro,
+      exList,
+      el("div", { class: "ex-form" }, exKind, exValue, exAdd, exPick),
+      exHint,
+      exError,
+      el("div", { class: "choice-buttons" }, el("button", { id: "ex-close", class: "btn pill", type: "button", onclick: () => closeExclusions() }, "Done")),
+    ),
+  );
+  let exPair = null;
+
+  function openExclusions(p) {
+    exPair = p.id;
+    exTitle.textContent = `Exceptions for "${p.remote_name}"`;
+    exIntro.textContent = "Items listed here are left alone on this computer and on Google Drive: they are not downloaded, not uploaded, and never deleted. Changes apply right away.";
+    exValue.value = "";
+    exError.textContent = "";
+    exKind.value = EXCLUDE_KINDS[0].value;
+    exPick.disabled = false;
+    updateExHint();
+    renderExclusions();
+    exDialog.hidden = false;
+    exValue.focus();
+  }
+
+  function closeExclusions() {
+    exDialog.hidden = true;
+    exPair = null;
+  }
+
+  function updateExHint(clearError = true) {
+    const k = EXCLUDE_KINDS.find((x) => x.value === exKind.value) || EXCLUDE_KINDS[0];
+    // Folders and files are picked, never typed; file types and names are typed.
+    exValue.hidden = !!k.pick;
+    exAdd.hidden = !!k.pick;
+    exPick.hidden = !k.pick;
+    exPick.textContent = k.pick || "";
+    exValue.placeholder = k.placeholder || "";
+    exHint.textContent = k.hint;
+    if (clearError) exError.textContent = "";
+  }
+
+  function renderExclusions() {
+    const p = (state?.pairs || []).find((x) => x.id === exPair);
+    const rules = p?.excludes || [];
+    if (!rules.length) {
+      fill(exList, el("li", { class: "muted", text: "Nothing is left out yet." }));
+      return;
+    }
+    fill(
+      exList,
+      ...rules.map((r) => {
+        const k = EXCLUDE_KINDS.find((x) => x.value === r.kind);
+        return el(
+          "li",
+          { class: "ex-row", "data-kind": r.kind },
+          el("span", { class: "ex-kind", text: k ? k.short : r.kind }),
+          el("span", { class: "ex-value", title: r.value, text: r.kind === "extension" ? `.${r.value}` : r.value }),
+          el("button", { class: "btn small", "data-action": "ex-remove", "aria-label": `Stop leaving out ${r.value}`, onclick: () => changeExclusion(false, r.kind, r.value) }, "Remove"),
+        );
+      }),
+    );
+  }
+
+  async function changeExclusion(add, kind, value) {
+    if (!exPair) return;
+    exError.textContent = "";
+    try {
+      await (add ? api.addExclude(exPair, kind, value) : api.removeExclude(exPair, kind, value));
+      if (add) exValue.value = "";
+      await refresh();
+      renderExclusions();
+    } catch (e) {
+      exError.textContent = message(e);
+    }
+  }
+
+  /** Opens the picker in the folder's own folder; Rust refuses anything outside it. */
+  async function pickExclusion() {
+    if (!exPair) return;
+    const kind = exKind.value;
+    exError.textContent = "";
+    exPick.disabled = true;
+    const label = exPick.textContent;
+    exPick.textContent = "Waiting for the picker…";
+    exHint.textContent = "A window to choose it opened. If you don't see it, look behind this one or in your taskbar. Pick something inside the mirrored folder.";
+    try {
+      const rel = await api.pickExclude(exPair, kind);
+      if (rel) await changeExclusion(true, kind, rel);
+    } catch (e) {
+      exError.textContent = message(e); // e.g. "That is outside the mirrored folder."
+    } finally {
+      exPick.disabled = false;
+      exPick.textContent = label;
+      updateExHint(false);
+    }
+  }
+
+  exPick.addEventListener("click", pickExclusion);
+  exKind.addEventListener("change", updateExHint);
+  exAdd.addEventListener("click", () => changeExclusion(true, exKind.value, exValue.value));
+  exValue.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      changeExclusion(true, exKind.value, exValue.value);
+    }
+  });
+
   // ---------- Home (UI-020): status, files moving now, what needs attention ----------
   const homeStatus = el("div", { class: "status-head" });
   const homeFiles = el("ul", { id: "home-files", class: "home-files" });
@@ -624,7 +756,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     ),
   );
 
-  fill(root, header, el("main", {}, signin, appBox), addDialog, choiceDialog);
+  fill(root, header, el("main", {}, signin, appBox), addDialog, choiceDialog, exDialog);
 
   // ---------- behaviour ----------
   async function run(fn) {
@@ -719,6 +851,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
             { class: "pair-actions" },
             el("button", { class: "btn small", "data-action": "open", onclick: () => run(() => api.openPath(p.local_path)) }, "Open folder"),
             el("button", { class: "btn small", "data-action": "toggle", onclick: () => run(() => api.togglePair(p.id)) }, p.enabled ? "Pause" : "Resume"),
+            el("button", { class: "btn small", "data-action": "exceptions", onclick: () => openExclusions(p) }, (p.excludes || []).length ? `Exceptions (${p.excludes.length})` : "Exceptions"),
             el("button", { class: "btn small", "data-action": "change-local", onclick: () => changeLocal(p) }, "Change local folder"),
             el("button", { class: "btn small", "data-action": "change-drive", onclick: () => changeDrive(p) }, "Change Drive folder"),
             el(
@@ -1265,6 +1398,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && !accountMenu.hidden) toggleAccountMenu(false);
+    if (ev.key === "Escape" && !exDialog.hidden) closeExclusions();
   });
 
   function renderConflictBadge() {

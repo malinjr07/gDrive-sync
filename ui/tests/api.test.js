@@ -18,6 +18,9 @@ describe("IPC contract", () => {
     await api.searchDriveFolders("a1", "inv");
     await api.togglePair("p1");
     await api.removePair("p1");
+    await api.pickExclude("p1", "folder");
+    await api.addExclude("p1", "extension", "tmp");
+    await api.removeExclude("p1", "extension", "tmp");
     await api.saveSettings({ device_name: "pc", recovery_path: "/r", retention_days: 1, interval_secs: 30 });
     await api.openPath("/home/u/Work");
     await api.getActivity(10);
@@ -25,6 +28,9 @@ describe("IPC contract", () => {
     expect(Object.keys(byName)).toEqual(
       expect.arrayContaining(["get_state", "add_pair", "list_drive_folders", "toggle_pair", "remove_pair", "save_settings", "open_path", "get_activity"]),
     );
+    expect(byName.pick_exclude).toMatchObject({ id: "p1", kind: "folder" });
+    expect(byName.add_exclude).toMatchObject({ id: "p1", kind: "extension", value: "tmp" });
+    expect(byName.remove_exclude).toMatchObject({ id: "p1", kind: "extension", value: "tmp" });
     expect(byName.set_client).toBeUndefined();
     expect(byName.add_pair).toMatchObject({ account: "a1", remoteId: "fid", localPath: "/home/u/Work" });
     expect(byName.list_drive_folders).toMatchObject({ parent: "shared" });
