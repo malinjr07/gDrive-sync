@@ -408,7 +408,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     { id: "tab-activity", role: "tabpanel", hidden: true },
     el("div", { class: "card wide" }, saStatus, saTable, saEmpty, saPager),
     el("h2", { class: "section-title", text: "History" }),
-    el("table", { class: "grid" }, el("thead", {}, el("tr", {}, ...["Time", "Folder", "What happened", "File", "From device"].map((h) => el("th", { text: h })))), eventsBody),
+    el("table", { class: "grid history-table" }, el("thead", {}, el("tr", {}, ...["Time", "Folder", "What happened", "File", "From device"].map((h) => el("th", { text: h })))), eventsBody),
     pager,
   );
 
