@@ -748,6 +748,16 @@ impl FakeOwnership {
             owned_by_me: n.owner == self.me,
             me_pending: Some(n.perms.get(&self.me).is_some_and(|p| p.1)),
             owner: Some(n.owner.clone()),
+            // Drive shows the permissions only to people who can share the item.
+            pending_owners: if n.owner == self.me {
+                n.perms
+                    .iter()
+                    .filter(|(_, p)| p.1)
+                    .map(|(e, _)| e.to_lowercase())
+                    .collect()
+            } else {
+                Vec::new()
+            },
         }
     }
 }

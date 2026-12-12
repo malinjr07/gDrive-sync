@@ -295,6 +295,13 @@ hr { border: none; border-top: 1px solid var(--line); margin: 20px 0; }
 .offer:first-child { border-top: 0; }
 .job progress { width: 100%; height: 6px; accent-color: var(--accent); margin: 6px 0; }
 .job details { margin-top: 6px; font-size: 13px; }
+/* Left-out items of a transfer (OWN-017). */
+.left-out-body { margin-top: 6px; max-height: 320px; overflow: auto; }
+.left-out-table { width: 100%; border-collapse: collapse; margin: 4px 0 8px; }
+.left-out-table th { text-align: left; font-weight: 500; color: var(--muted); padding: 4px 8px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--card, #fff); }
+.left-out-table td { padding: 4px 8px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+.left-out-table .link-btn { text-align: left; padding: 0; color: var(--accent, #0b57d0); background: none; border: 0; font: inherit; cursor: pointer; }
+.left-out-table .link-btn:hover { text-decoration: underline; }
 .choice-buttons { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 14px; }
 #choice-dialog .dlg { max-width: 520px; }
 .badge.waiting, .badge.paused { background: #fef7e0; color: #7a4f01; }

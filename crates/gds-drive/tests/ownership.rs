@@ -189,3 +189,41 @@ async fn net_022_quota_gate_waits_instead_of_going_over() {
     assert!(t.elapsed() >= Duration::from_millis(290), "{:?}", t.elapsed());
     assert!(gate.used() <= 250);
 }
+
+#[tokio::test]
+async fn own_018_children_report_who_is_already_offered_ownership() {
+    let (server, client) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"files": [
+            {"id": "a", "name": "a.txt", "mimeType": "text/plain", "ownedByMe": true,
+             "owners": [{"emailAddress": "me@gmail.com"}],
+             "permissions": [
+                {"emailAddress": "me@gmail.com", "pendingOwner": false},
+                {"emailAddress": "Bob@Gmail.com", "pendingOwner": true},
+                {"emailAddress": "carol@gmail.com"}
+             ]},
+            {"id": "b", "name": "b.txt", "mimeType": "text/plain", "ownedByMe": false,
+             "owners": [{"emailAddress": "carol@gmail.com"}]}
+        ]})))
+        .mount(&server)
+        .await;
+    let kids = client.children("root").await.unwrap();
+    assert_eq!(kids[0].pending_owners, vec!["bob@gmail.com".to_string()]);
+    assert!(
+        kids[1].pending_owners.is_empty(),
+        "no permissions shown to non-owners"
+    );
+    assert_eq!(kids[1].owner.as_deref(), Some("carol@gmail.com"));
+    let req = &server.received_requests().await.unwrap()[0];
+    let fields = req
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "fields")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+    assert!(
+        fields.contains("permissions(emailAddress,pendingOwner)"),
+        "{fields}"
+    );
+}

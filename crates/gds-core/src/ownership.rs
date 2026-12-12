@@ -36,6 +36,8 @@ pub const SHARING_LIMIT_WAIT_MS: i64 = 60 * 60 * 1000;
 pub const NETWORK_WAIT_MS: i64 = 60 * 1000;
 /// Failed items listed per job (the count is always complete).
 const MAX_FAILURES_KEPT: usize = 200;
+/// Left-out items listed per job (the count is always complete).
+pub const MAX_LEFT_OUT_KEPT: usize = 2000;
 /// Save the job after this many items.
 const SAVE_EVERY: u64 = 50;
 
@@ -95,6 +97,41 @@ pub struct OwnItem {
     pub me_pending: Option<bool>,
     /// The owner's email, when Drive shows it.
     pub owner: Option<String>,
+    /// Emails (lower case) already offered ownership of it and not yet accepted,
+    /// when Drive shows the permissions (only to people who can share it).
+    #[serde(default)]
+    pub pending_owners: Vec<String>,
+}
+
+/// Why an item was left out of a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftOutReason {
+    /// Send: someone else owns it, so only they can give it away.
+    NotYours,
+    /// Send: the recipient owns it already (an earlier transfer was accepted).
+    AlreadyTheirs,
+    /// Accept: it is already yours.
+    AlreadyYours,
+    /// Accept: it was not offered to you.
+    NotOffered,
+}
+
+/// One item a job left out, for the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftOut {
+    /// Drive ID.
+    pub id: String,
+    /// Name.
+    pub name: String,
+    /// Whether it is a folder.
+    #[serde(default)]
+    pub is_folder: bool,
+    /// The owner's email, when Drive shows it.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Why.
+    pub reason: LeftOutReason,
 }
 
 /// A folder someone offered to this account.
@@ -224,6 +261,13 @@ pub struct Job {
     /// Items left out (owned by someone else, or nothing to accept).
     #[serde(default)]
     pub skipped: u64,
+    /// The first left-out items, with the reason (OWN-017).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+    /// Send: items you own that were already offered to the recipient, so no
+    /// second request was sent (OWN-018).
+    #[serde(default)]
+    pub already_offered: u64,
     /// Items that failed.
     #[serde(default)]
     pub failed: u64,
@@ -275,6 +319,8 @@ impl Job {
             total: 0,
             done: 0,
             skipped: 0,
+            left_out: Vec::new(),
+            already_offered: 0,
             failed: 0,
             failures: Vec::new(),
             in_batch: 0,
@@ -290,6 +336,28 @@ impl Job {
     pub fn for_account(mut self, account_id: &str) -> Self {
         self.account_id = account_id.to_string();
         self
+    }
+
+    /// A new job for the same folder, person, scope and account, to run again
+    /// after this one ended (OWN-018). A send only offers items you still own
+    /// that are not already offered to the recipient; an accept only accepts
+    /// what is still offered to you.
+    ///
+    /// # Errors
+    /// While this job is still running or paused.
+    pub fn again(&self, id: String, now_ms: i64) -> Result<Self, String> {
+        if !matches!(self.status, Status::Done | Status::Failed | Status::Cancelled) {
+            return Err("This transfer has not finished yet.".into());
+        }
+        let root = OwnItem {
+            id: self.root_id.clone(),
+            name: self.root_name.clone(),
+            ..OwnItem::default()
+        };
+        Ok(
+            Self::new(id, self.direction, self.scope, &root, &self.email, now_ms)
+                .for_account(&self.account_id),
+        )
     }
 
     /// Whether the job still has work to do.
@@ -467,20 +535,55 @@ pub async fn scan<A: OwnershipApi>(
     save(job);
 }
 
-/// Queues an item if this job can act on it; counts it as skipped otherwise.
+/// Queues an item if this job can act on it; counts it as skipped otherwise,
+/// remembering why (OWN-017). A send skips items already offered to the
+/// recipient (OWN-018).
 fn consider(job: &mut Job, it: &OwnItem) {
     job.total += 1;
-    let wanted = match job.direction {
-        Direction::Send => it.owned_by_me,
-        Direction::Accept => !it.owned_by_me && it.me_pending != Some(false),
+    let left = match job.direction {
+        Direction::Send if !it.owned_by_me => {
+            let theirs = it
+                .owner
+                .as_deref()
+                .is_some_and(|o| o.eq_ignore_ascii_case(job.email.trim()));
+            Some(if theirs {
+                LeftOutReason::AlreadyTheirs
+            } else {
+                LeftOutReason::NotYours
+            })
+        }
+        Direction::Send => {
+            if it
+                .pending_owners
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(job.email.trim()))
+            {
+                job.already_offered += 1;
+                return;
+            }
+            None
+        }
+        Direction::Accept if it.owned_by_me => Some(LeftOutReason::AlreadyYours),
+        Direction::Accept if it.me_pending == Some(false) => Some(LeftOutReason::NotOffered),
+        Direction::Accept => None,
     };
-    if wanted {
-        job.queue.push_back(QueuedItem {
+    match left {
+        None => job.queue.push_back(QueuedItem {
             id: it.id.clone(),
             name: it.name.clone(),
-        });
-    } else {
-        job.skipped += 1;
+        }),
+        Some(reason) => {
+            job.skipped += 1;
+            if job.left_out.len() < MAX_LEFT_OUT_KEPT {
+                job.left_out.push(LeftOut {
+                    id: it.id.clone(),
+                    name: it.name.clone(),
+                    is_folder: it.is_folder,
+                    owner: it.owner.clone(),
+                    reason,
+                });
+            }
+        }
     }
 }
 

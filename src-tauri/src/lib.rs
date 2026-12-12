@@ -143,6 +143,8 @@ pub fn run() {
             commands::start_transfer,
             commands::accept_transfer,
             commands::ownership_job_action,
+            commands::get_left_out,
+            commands::run_transfer_again,
             commands::set_paused,
             commands::get_account,
             commands::open_drive,

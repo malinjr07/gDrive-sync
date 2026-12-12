@@ -352,3 +352,134 @@ async fn own_013_stop_request_halts_mid_batch() {
     assert_eq!(job.done, 3, "no requests after the stop");
     assert_eq!(job.status, Status::Running, "the caller decides the new status");
 }
+
+#[tokio::test]
+async fn own_017_left_out_items_are_listed_with_owner_and_reason() {
+    use gds_core::ownership::LeftOutReason;
+    let d = tree();
+    let mut send = start(&d, Direction::Send, Scope::Everything, BOB).await;
+    assert_eq!(send.skipped, 1);
+    assert_eq!(send.left_out.len(), 1);
+    let it = &send.left_out[0];
+    assert_eq!((it.id.as_str(), it.name.as_str()), ("carols.pdf", "carols.pdf"));
+    assert_eq!(it.owner.as_deref(), Some(CAROL));
+    assert_eq!(it.reason, LeftOutReason::NotYours);
+    assert!(!it.is_folder);
+    finish(&d, &mut send, MAX_BATCH).await;
+
+    // Bob accepts: Carol's file was never offered to him.
+    let bob = d.as_user(BOB);
+    let mut acc = start(&bob, Direction::Accept, Scope::Everything, ALICE).await;
+    assert_eq!(acc.left_out.len(), 1);
+    assert_eq!(acc.left_out[0].reason, LeftOutReason::NotOffered);
+    finish(&bob, &mut acc, MAX_BATCH).await;
+
+    // Alice looks again: everything she gave is Bob's now.
+    let again = start(&d, Direction::Send, Scope::Everything, BOB).await;
+    assert_eq!((again.skipped, again.queue.len()), (9, 0));
+    let theirs = again
+        .left_out
+        .iter()
+        .filter(|l| l.reason == LeftOutReason::AlreadyTheirs)
+        .count();
+    assert_eq!(theirs, 8, "already given to Bob");
+    assert!(again
+        .left_out
+        .iter()
+        .any(|l| l.id == "carols.pdf" && l.reason == LeftOutReason::NotYours));
+    assert!(again.left_out.iter().any(|l| l.id == "Docs" && l.is_folder));
+
+    // Accepting what is already yours.
+    let mine = start(&bob, Direction::Accept, Scope::FolderOnly, ALICE).await;
+    assert_eq!(mine.left_out[0].reason, LeftOutReason::AlreadyYours);
+}
+
+#[tokio::test]
+async fn own_017_the_list_is_capped_but_the_count_is_complete() {
+    use gds_core::ownership::MAX_LEFT_OUT_KEPT;
+    let d = tree();
+    for i in 0..MAX_LEFT_OUT_KEPT + 5 {
+        d.add(&format!("c{i}"), Some("Project"), false, CAROL);
+    }
+    let job = start(&d, Direction::Send, Scope::Everything, BOB).await;
+    assert_eq!(job.skipped, (MAX_LEFT_OUT_KEPT + 6) as u64);
+    assert_eq!(job.left_out.len(), MAX_LEFT_OUT_KEPT);
+    assert_eq!(job.queue.len(), 8);
+}
+
+#[tokio::test]
+async fn own_018_send_again_only_sends_what_is_not_offered_yet() {
+    let d = tree();
+    let mut first = start(&d, Direction::Send, Scope::Everything, BOB).await;
+    first.account_id = "acc1".into();
+    assert!(first.again("j2".into(), 5).is_err(), "not while it is running");
+    finish(&d, &mut first, MAX_BATCH).await;
+    assert_eq!(first.status, Status::Done);
+
+    // A file added afterwards, and one Alice now owns that she did not before.
+    d.add("new.txt", Some("Docs"), false, ALICE);
+    let edits = d.edits();
+
+    let mut job = first.again("j2".into(), 5).unwrap();
+    assert_eq!(
+        (job.id.as_str(), job.account_id.as_str(), job.email.as_str()),
+        ("j2", "acc1", BOB)
+    );
+    assert_eq!(
+        (job.direction, job.scope, job.status),
+        (Direction::Send, Scope::Everything, Status::Scanning)
+    );
+    assert_eq!(
+        (job.root_id.as_str(), job.created_ms, job.done, job.skipped),
+        ("Project", 5, 0, 0)
+    );
+    scan(&d, &mut job, 5, &mut |_| {}, &|| false).await;
+    assert_eq!(
+        job.already_offered, 8,
+        "the 8 items Bob was offered are not asked again"
+    );
+    assert_eq!(job.skipped, 1, "Carol's file");
+    assert_eq!(job.queue.len(), 1);
+    finish(&d, &mut job, MAX_BATCH).await;
+    assert_eq!((job.status, job.done, job.failed), (Status::Done, 1, 0));
+    assert!(d.pending("new.txt", BOB));
+    assert!(d.edits() - edits <= 3, "one new request, not nine");
+
+    // Nothing new: nothing is sent.
+    let mut none = job.again("j3".into(), 6).unwrap();
+    scan(&d, &mut none, 6, &mut |_| {}, &|| false).await;
+    assert_eq!(
+        (none.status, none.already_offered, none.queue.len()),
+        (Status::Done, 9, 0)
+    );
+}
+
+#[tokio::test]
+async fn own_018_accept_again_takes_what_is_still_offered() {
+    let d = tree();
+    let mut send = start(&d, Direction::Send, Scope::Everything, BOB).await;
+    finish(&d, &mut send, MAX_BATCH).await;
+    let bob = d.as_user(BOB);
+    let mut acc = start(&bob, Direction::Accept, Scope::Everything, ALICE).await;
+    run_batch(
+        &bob,
+        &mut acc,
+        Batching { size: 2, wait_ms: 0 },
+        &|| 0,
+        &mut |_| {},
+        &|| false,
+    )
+    .await;
+    acc.cancel();
+    assert_eq!(acc.done, 2);
+
+    let mut again = acc.again("j2".into(), 1).unwrap();
+    assert_eq!(again.direction, Direction::Accept);
+    scan(&bob, &mut again, 1, &mut |_| {}, &|| false).await;
+    assert_eq!(again.queue.len(), 6, "the 6 still offered");
+    assert_eq!(again.skipped, 3, "2 already Bob's, Carol's not offered");
+    finish(&bob, &mut again, MAX_BATCH).await;
+    for id in ALICES {
+        assert_eq!(d.owner(id), BOB, "{id}");
+    }
+}

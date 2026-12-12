@@ -41,7 +41,11 @@ export const listIncoming = (account) => invoke("list_incoming", { account });
 export const startTransfer = (account, folderId, email, scope) => invoke("start_transfer", { account, folderId, email, scope });
 export const acceptTransfer = (account, folderId, scope, from) => invoke("accept_transfer", { account, folderId, scope, from });
 export const ownershipJobAction = (id, action) => invoke("ownership_job_action", { id, action });
+export const getLeftOut = (id) => invoke("get_left_out", { id });
+export const runTransferAgain = (id) => invoke("run_transfer_again", { id });
 export const setPaused = (paused) => invoke("set_paused", { paused });
 export const getAccount = (account) => invoke("get_account", { account });
 export const openDrive = (folderId = null, account = null) => invoke("open_drive", { folderId, account });
+// Opens one Drive file or folder by ID (OWN-017).
+export const openDriveItem = (fileId, account = null) => invoke("open_drive", { folderId: null, account, fileId });
 export const openStorage = (account = null) => invoke("open_storage", { account });

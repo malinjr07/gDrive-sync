@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Ownership transfer
+
+- **See what was left out.** A finished transfer that left items out now has a "N items left out: see
+  which and why" list: each item's name (opens in Google Drive), its owner and the reason: someone
+  else owns it, the recipient already owns it, it's already yours, or it wasn't offered to you.
+- **Send again / Accept again.** Runs a finished transfer again. A send only asks for items you still
+  own that aren't offered to the recipient yet, so nobody gets a second request for the same item;
+  the card shows how many were already offered. An accept takes whatever is still offered to you.
+
+
 ## 0.4.1 (2026-12-10)
 
 ### Fixed

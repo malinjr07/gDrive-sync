@@ -56,6 +56,9 @@ function fakeApi(state) {
     startTransfer: vi.fn(async () => {}),
     acceptTransfer: vi.fn(async () => {}),
     ownershipJobAction: vi.fn(async () => {}),
+    getLeftOut: vi.fn(async () => []),
+    runTransferAgain: vi.fn(async () => {}),
+    openDriveItem: vi.fn(async () => {}),
     resolveConflict: vi.fn(async () => {}),
     resolveAllConflicts: vi.fn(async () => 0),
     revealConflictFile: vi.fn(async () => {}),
@@ -1144,5 +1147,141 @@ describe("UI-021 Home status icon and no stray 'null'", () => {
     s = baseState({ conflicts: 1, paused: true, pairs: [upToDate()] });
     await app.refresh();
     expect(tone()).toBe("pause");
+  });
+});
+
+describe("OWN-017 / OWN-018 left-out items and Send again", () => {
+  const done = (over = {}) => ({
+    id: "j1",
+    account_id: "a1",
+    direction: "send",
+    scope: "everything",
+    root_id: "fid",
+    root_name: "Transfer-Files",
+    email: "alimaruf029@gmail.com",
+    created_ms: 1,
+    status: "done",
+    next_at_ms: null,
+    found: 7209,
+    left: 0,
+    done: 6017,
+    skipped: 1192,
+    left_out_listed: 1192,
+    already_offered: 0,
+    failed: 0,
+    failures: [],
+    batches: 7,
+    last_error: null,
+    ...over,
+  });
+  const items = (count) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `id${i}`,
+      name: `file${i}.jpg`,
+      is_folder: i === 0,
+      owner: i % 2 ? "alimaruf029@gmail.com" : "carol@gmail.com",
+      reason: i % 2 ? "already_theirs" : "not_yours",
+    }));
+
+  async function openTab(api) {
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click("[data-tab='ownership']");
+  }
+
+  it("lists the left-out items with their owner and why, 100 at a time, kept open across refreshes", async () => {
+    const api = fakeApi(() => baseState());
+    api.getOwnership.mockResolvedValue({ batch: 1000, wait_min: 10, jobs: [done()] });
+    api.getLeftOut.mockResolvedValue(items(150));
+    await openTab(api);
+    const box = $("[data-job='j1'] [data-left-out='j1']");
+    expect(box.querySelector("summary").textContent).toBe("1,192 items left out: see which and why");
+    expect(api.getLeftOut).not.toHaveBeenCalled(); // loaded only when opened
+    box.open = true;
+    box.dispatchEvent(new Event("toggle"));
+    await flush();
+    expect(api.getLeftOut).toHaveBeenCalledWith("j1");
+    const rows = () => root.querySelectorAll("[data-left-out='j1'] tbody tr");
+    expect(rows().length).toBe(100);
+    expect(rows()[0].textContent).toContain("file0.jpg (folder)");
+    expect(rows()[0].textContent).toContain("Owned by carol@gmail.com");
+    expect(rows()[1].textContent).toContain("Already owned by alimaruf029@gmail.com");
+    await click("[data-left-out='j1'] [data-action='more-left-out']");
+    expect(rows().length).toBe(150);
+    expect($("[data-left-out='j1'] [data-action='more-left-out']")).toBeNull();
+
+    await click("[data-left-out='j1'] [data-item='id3'] button");
+    expect(api.openDriveItem).toHaveBeenCalledWith("id3", "a1");
+
+    await click("[data-tab='home']");
+    await click("[data-tab='ownership']");
+    await flush();
+    expect($("[data-left-out='j1']").open).toBe(true);
+    expect(rows().length).toBe(150);
+    expect(api.getLeftOut).toHaveBeenCalledTimes(1);
+  });
+
+  it("says when only part of the list was kept", async () => {
+    const api = fakeApi(() => baseState());
+    api.getOwnership.mockResolvedValue({ batch: 1000, wait_min: 10, jobs: [done({ skipped: 2500, left_out_listed: 2000 })] });
+    api.getLeftOut.mockResolvedValue(items(2000));
+    await openTab(api);
+    const box = $("[data-left-out='j1']");
+    box.open = true;
+    box.dispatchEvent(new Event("toggle"));
+    await flush();
+    expect(box.textContent).toContain("Only the first 2,000 of 2,500 are listed.");
+  });
+
+  it("explains that transfers from before this version have no list", async () => {
+    const api = fakeApi(() => baseState());
+    api.getOwnership.mockResolvedValue({ batch: 1000, wait_min: 10, jobs: [done({ left_out_listed: 0 })] });
+    api.getLeftOut.mockResolvedValue([]);
+    await openTab(api);
+    const box = $("[data-left-out='j1']");
+    box.open = true;
+    box.dispatchEvent(new Event("toggle"));
+    await flush();
+    expect(box.textContent).toContain("ran before GD Sync kept a list");
+    expect(box.textContent).toContain("Send again");
+    expect(box.querySelector("table")).toBeNull();
+  });
+
+  it("shows no list when nothing was left out, and none while still scanning", async () => {
+    const api = fakeApi(() => baseState());
+    api.getOwnership.mockResolvedValue({
+      batch: 1000,
+      wait_min: 10,
+      jobs: [done({ skipped: 0 }), done({ id: "j2", status: "scanning", skipped: 4 })],
+    });
+    await openTab(api);
+    expect($("[data-left-out]")).toBeNull();
+  });
+
+  it("Send again asks first, then starts a new transfer; only finished transfers offer it", async () => {
+    const api = fakeApi(() => baseState());
+    api.getOwnership.mockResolvedValue({
+      batch: 1000,
+      wait_min: 10,
+      jobs: [
+        done({ already_offered: 6017, done: 12 }),
+        done({ id: "j2", status: "running", left: 10 }),
+        done({ id: "j3", direction: "accept", status: "cancelled", email: "alice@gmail.com" }),
+      ],
+    });
+    await openTab(api);
+    expect($("[data-job='j1']").textContent).toContain("12 requests sent · 6,017 already offered · 1,192 left out");
+    expect($("[data-job='j2'] [data-action='again']")).toBeNull();
+    expect($("[data-job='j3'] [data-action='again']").textContent).toBe("Accept again");
+    const again = $("[data-job='j1'] [data-action='again']");
+    expect(again.textContent).toBe("Send again");
+
+    api.confirm.mockReturnValueOnce(false);
+    await click("[data-job='j1'] [data-action='again']");
+    expect(api.runTransferAgain).not.toHaveBeenCalled();
+    expect(api.confirm.mock.calls.at(-1)[0]).toContain("Nothing is sent twice");
+    await click("[data-job='j1'] [data-action='again']");
+    expect(api.runTransferAgain).toHaveBeenCalledWith("j1");
+    expect(api.getOwnership.mock.calls.length).toBeGreaterThan(1);
   });
 });

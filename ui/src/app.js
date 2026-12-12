@@ -1085,10 +1085,114 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
         return `${n(j.done)} of ${n(j.done + j.failed + j.left)} ${verb} · next batch ${at ? `at ${at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} (in ${mins} min)` : "soon"}`;
       }
       case "done":
-        return `${n(j.done)} ${verb}${j.skipped ? ` · ${n(j.skipped)} left out` : ""}${j.failed ? ` · ${n(j.failed)} failed` : ""}`;
+        return `${n(j.done)} ${verb}${j.already_offered ? ` · ${n(j.already_offered)} already offered` : ""}${j.skipped ? ` · ${n(j.skipped)} left out` : ""}${j.failed ? ` · ${n(j.failed)} failed` : ""}`;
       default:
         return `${n(j.done)} ${verb} · ${n(j.left)} left`;
     }
+  }
+
+  // Left-out items per transfer (OWN-017): loaded when first opened, kept open
+  // across refreshes.
+  const leftOutOpen = new Set();
+  const leftOutCache = new Map(); // job id -> Promise of its list
+  const leftOutShown = new Map(); // job id -> rows shown
+  const LEFT_OUT_PAGE = 100;
+  const LEFT_OUT_WHY = {
+    not_yours: (it) => (it.owner ? `Owned by ${it.owner}` : "Owned by someone else"),
+    already_theirs: (it) => `Already owned by ${it.owner || "the new owner"}`,
+    already_yours: () => "Already yours",
+    not_offered: (it) => (it.owner ? `Not offered to you (owner: ${it.owner})` : "Not offered to you"),
+  };
+
+  function leftOutBox(j) {
+    const n = (x) => Number(x || 0).toLocaleString();
+    const body = el("div", { class: "left-out-body" });
+    const box = el(
+      "details",
+      {
+        class: "left-out",
+        "data-left-out": j.id,
+        ontoggle: () => {
+          if (box.open && !leftOutOpen.has(j.id)) {
+            leftOutOpen.add(j.id);
+            void showLeftOut(j, body);
+          } else if (!box.open) {
+            leftOutOpen.delete(j.id);
+          }
+        },
+      },
+      el("summary", { text: `${n(j.skipped)} item${j.skipped === 1 ? "" : "s"} left out: see which and why` }),
+      body,
+    );
+    if (leftOutOpen.has(j.id)) {
+      box.open = true;
+      void showLeftOut(j, body);
+    }
+    return box;
+  }
+
+  async function showLeftOut(j, body, shown = leftOutShown.get(j.id) || LEFT_OUT_PAGE) {
+    const n = (x) => Number(x || 0).toLocaleString();
+    leftOutShown.set(j.id, shown);
+    if (!leftOutCache.has(j.id)) {
+      fill(body, el("p", { class: "muted", text: "Loading…" }));
+      leftOutCache.set(j.id, api.getLeftOut(j.id));
+    }
+    let list;
+    try {
+      list = (await leftOutCache.get(j.id)) || [];
+    } catch (e) {
+      leftOutCache.delete(j.id);
+      fill(body, el("p", { class: "pair-err", text: message(e) }));
+      return;
+    }
+    if (!list.length) {
+      fill(
+        body,
+        el("p", {
+          class: "muted",
+          text: `This transfer ran before GD Sync kept a list of what it left out. Use ${j.direction === "send" ? "Send again" : "Accept again"} to look through the folder again: the new transfer lists everything it leaves out, and sends nothing twice.`,
+        }),
+      );
+      return;
+    }
+    const rows = list.slice(0, shown).map((it) =>
+      el(
+        "tr",
+        { "data-item": it.id },
+        el(
+          "td",
+          {},
+          el("button", { class: "link-btn", title: "Open in Google Drive", onclick: () => run(() => api.openDriveItem(it.id, j.account_id || null)) }, `${it.name}${it.is_folder ? " (folder)" : ""}`),
+        ),
+        el("td", { text: (LEFT_OUT_WHY[it.reason] || (() => it.reason))(it) }),
+      ),
+    );
+    const hint =
+      j.direction === "send"
+        ? "Only an item's owner can give it away. Items owned by another of your accounts: give the folder from that account. Items you get back later: use Send again."
+        : "Only items offered to you can be accepted.";
+    fill(
+      body,
+      el("p", { class: "hint", text: hint }),
+      el("table", { class: "left-out-table" }, el("thead", {}, el("tr", {}, el("th", { text: "Item" }), el("th", { text: "Why" }))), el("tbody", {}, ...rows)),
+      shown < list.length
+        ? el("button", { class: "btn small", "data-action": "more-left-out", onclick: () => showLeftOut(j, body, shown + LEFT_OUT_PAGE) }, `Show ${n(Math.min(LEFT_OUT_PAGE, list.length - shown))} more`)
+        : null,
+      j.skipped > list.length ? el("p", { class: "muted", text: `Only the first ${n(list.length)} of ${n(j.skipped)} are listed.` }) : null,
+    );
+  }
+
+  /** Starts a finished transfer again (OWN-018). */
+  async function runAgain(j) {
+    const what =
+      j.direction === "send"
+        ? `Send "${j.root_name}" to ${j.email} again? GD Sync looks through the folder again and sends a request only for items you still own that aren't offered to ${j.email} yet. Nothing is sent twice.`
+        : `Accept "${j.root_name}" again? GD Sync looks through the folder again and accepts whatever is still offered to you.`;
+    if (!api.confirm(what)) return;
+    leftOutCache.delete(j.id);
+    await run(() => api.runTransferAgain(j.id));
+    await refreshOwnership();
   }
 
   function jobCard(j) {
@@ -1118,10 +1222,14 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
             el("ul", {}, ...j.failures.map((f) => el("li", { text: `${f.name}: ${f.reason}` }))),
           )
         : null,
+      j.skipped > 0 && j.status !== "scanning" ? leftOutBox(j) : null,
       el(
         "div",
         { class: "pair-actions" },
         active ? act("pause", "Pause") : null,
+        ["done", "failed", "cancelled"].includes(j.status)
+          ? el("button", { class: "btn small primary", "data-action": "again", onclick: () => runAgain(j) }, j.direction === "send" ? "Send again" : "Accept again")
+          : null,
         j.status === "paused" ? act("resume", "Resume", "btn small primary") : null,
         active || j.status === "paused" ? act("cancel", "Cancel", "btn small danger") : null,
         !active ? act("remove", "Remove from list") : null,

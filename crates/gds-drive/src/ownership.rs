@@ -23,7 +23,7 @@ pub const PROP_OFFER_TO: &str = "gds_xfer_to";
 /// Folder property set on an offered folder: who offered it.
 pub const PROP_OFFER_FROM: &str = "gds_xfer_from";
 
-const ITEM_FIELDS: &str = "id,name,mimeType,ownedByMe,owners(emailAddress),capabilities(canAcceptOwnership)";
+const ITEM_FIELDS: &str = "id,name,mimeType,ownedByMe,owners(emailAddress),capabilities(canAcceptOwnership),permissions(emailAddress,pendingOwner)";
 /// Most items of "Shared with me" looked at for offers.
 const SHARED_SCAN_LIMIT: usize = 5000;
 
@@ -55,6 +55,9 @@ struct ItemJson {
     owners: Vec<Person>,
     #[serde(default)]
     capabilities: Caps,
+    /// Shown only to people who can share the item.
+    #[serde(default)]
+    permissions: Vec<PermJson>,
     #[serde(default)]
     properties: BTreeMap<String, String>,
 }
@@ -65,6 +68,12 @@ impl From<ItemJson> for OwnItem {
             is_folder: f.mime_type == FOLDER_MIME,
             owner: f.owners.into_iter().find_map(|p| p.email_address),
             me_pending: f.capabilities.can_accept_ownership,
+            pending_owners: f
+                .permissions
+                .iter()
+                .filter(|p| p.pending_owner)
+                .filter_map(|p| p.email_address.as_deref().map(str::to_lowercase))
+                .collect(),
             owned_by_me: f.owned_by_me,
             name: f.name,
             id: f.id,

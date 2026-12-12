@@ -23,7 +23,9 @@ use crate::conflicts::{self, Choice, ConflictStore, FileFacts};
 use crate::runner::{ActivityPage, PairStatus};
 use crate::service::{self, Legal, SettingsInput};
 use gds_core::config::random_id;
-use gds_core::ownership::{valid_email, Direction, Failure, Incoming, Job, OwnershipApi, Scope, Status};
+use gds_core::ownership::{
+    valid_email, Direction, Failure, Incoming, Job, LeftOut, OwnershipApi, Scope, Status,
+};
 use gds_drive::client::StorageQuota;
 
 /// Everything the commands share.
@@ -651,6 +653,10 @@ pub struct JobView {
     left: u64,
     done: u64,
     skipped: u64,
+    /// How many left-out items can be listed (OWN-017); the rest are counted only.
+    left_out_listed: u64,
+    /// Send: items already offered to the recipient, so not sent again (OWN-018).
+    already_offered: u64,
     failed: u64,
     failures: Vec<Failure>,
     batches: u32,
@@ -663,6 +669,8 @@ impl From<Job> for JobView {
             left: j.queue.len() as u64,
             found: j.total,
             failures: j.failures.into_iter().take(20).collect(),
+            left_out_listed: j.left_out.len() as u64,
+            already_offered: j.already_offered,
             id: j.id,
             account_id: j.account_id,
             direction: j.direction,
@@ -810,6 +818,42 @@ pub async fn accept_transfer(
     Ok(())
 }
 
+/// The items a transfer left out, and why (OWN-017).
+#[tauri::command]
+pub async fn get_left_out(state: State<'_, AppState>, id: String) -> CmdResult<Vec<LeftOut>> {
+    let owner = state.hub.owner_of_job(&id)?;
+    owner
+        .ownership
+        .jobs()
+        .into_iter()
+        .find(|j| j.id == id)
+        .map(|j| j.left_out)
+        .ok_or_else(|| "That transfer is not in the list anymore.".to_string())
+}
+
+/// Starts a finished transfer again as a new one (OWN-018): a send offers only
+/// the items you still own that are not offered to the recipient yet; an accept
+/// takes only what is still offered to you.
+#[tauri::command]
+pub async fn run_transfer_again(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    let owner = state.hub.owner_of_job(&id)?;
+    let jobs = owner.ownership.jobs();
+    let old = jobs
+        .iter()
+        .find(|j| j.id == id)
+        .ok_or("That transfer is not in the list anymore.")?;
+    signed_in_account(&state, &old.account_id)?;
+    if jobs
+        .iter()
+        .any(|j| j.active() && j.direction == old.direction && j.root_id == old.root_id)
+    {
+        return Err("This folder is already being transferred.".into());
+    }
+    let job = old.again(random_id(8), clock::to_ms(std::time::SystemTime::now()))?;
+    owner.ownership.add(job);
+    Ok(())
+}
+
 /// Pause, resume, cancel or remove an ownership job.
 #[tauri::command]
 pub async fn ownership_job_action(state: State<'_, AppState>, id: String, action: String) -> CmdResult<()> {
@@ -920,11 +964,16 @@ pub async fn open_drive(
     state: State<'_, AppState>,
     folder_id: Option<String>,
     account: Option<String>,
+    file_id: Option<String>,
 ) -> CmdResult<()> {
-    let base = match folder_id.as_deref() {
-        Some(id) if service::valid_drive_id(id) => format!("https://drive.google.com/drive/folders/{id}"),
-        Some(_) => return Err("That is not a valid Google Drive folder.".into()),
-        None => "https://drive.google.com/drive/my-drive".to_string(),
+    let base = match (folder_id.as_deref(), file_id.as_deref()) {
+        (_, Some(id)) if service::valid_drive_id(id) => format!("https://drive.google.com/open?id={id}"),
+        (_, Some(_)) => return Err("That is not a valid Google Drive item.".into()),
+        (Some(id), None) if service::valid_drive_id(id) => {
+            format!("https://drive.google.com/drive/folders/{id}")
+        }
+        (Some(_), None) => return Err("That is not a valid Google Drive folder.".into()),
+        (None, None) => "https://drive.google.com/drive/my-drive".to_string(),
     };
     let email = email_of(&state, account.as_deref()).await;
     let url = service::drive_web_url(&base, email.as_deref());
