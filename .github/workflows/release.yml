@@ -69,8 +69,29 @@ jobs:
             exit 1
           fi
 
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ -n "${{ inputs.tag }}" ]; then
+              TAG="${{ inputs.tag }}"
+            else
+              VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version)")
+              TAG="v${VERSION}"
+            fi
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) TAG="v${TAG}" ;;
+          esac
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
       - name: Build Tauri app (${{ matrix.bundles }})
         env:
+          GDS_RELEASE_TAG: ${{ steps.tag.outputs.tag }}
           GOOGLE_CLIENT_ID: ${{ secrets.GDS_EMBEDDED_CLIENT_ID || secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GDS_EMBEDDED_CLIENT_SECRET || secrets.GOOGLE_CLIENT_SECRET }}
           GDS_EMBEDDED_CLIENT_ID: ${{ secrets.GDS_EMBEDDED_CLIENT_ID || secrets.GOOGLE_CLIENT_ID }}
@@ -81,10 +102,16 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-assets
+          TAG="${{ steps.tag.outputs.tag }}"
           for ext in deb rpm exe msi; do
-            file=$(find target/release/bundle -type f -name "*.${ext}" | head -n 1)
-            if [ -n "$file" ]; then
-              cp -v "$file" "release-assets/GD-Sync.${ext}"
+            staged="target/release/bundle/GD-Sync-${TAG}.${ext}"
+            if [ -f "$staged" ]; then
+              cp -v "$staged" "release-assets/GD-Sync-${TAG}.${ext}"
+            else
+              file=$(find target/release/bundle -type f -name "*.${ext}" ! -name "GD-Sync*" | head -n 1)
+              if [ -n "$file" ]; then
+                cp -v "$file" "release-assets/GD-Sync-${TAG}.${ext}"
+              fi
             fi
           done
 
