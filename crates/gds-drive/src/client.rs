@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use gds_core::ownership::SHARING_LIMIT;
-use gds_core::remote::{Meter, Props, Remote, RemoteError, RemoteFile, FOLDER_MIME};
+use gds_core::remote::{Change, Meter, Props, Remote, RemoteError, RemoteFile, FOLDER_MIME};
 
 use crate::quota::{units_for, QuotaGate};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE};
@@ -798,6 +798,65 @@ impl<T: TokenProvider> DriveClient<T> {
             match c.next_page_token {
                 Some(n) if !n.is_empty() => tok = n,
                 _ => return Ok((count, tok)),
+            }
+        }
+    }
+
+    /// Drive's change log since `token`, with every changed item's full details,
+    /// oldest first, and the new position (SCALE-001). Pages are followed to the
+    /// end. Changes to a shared drive itself (not to an item in it) are skipped.
+    pub async fn changes_list(&self, token: &str) -> Result<(Vec<Change>, String), RemoteError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ChangeJson {
+            file_id: Option<String>,
+            #[serde(default)]
+            removed: bool,
+            file: Option<FileJson>,
+            change_type: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Changes {
+            next_page_token: Option<String>,
+            new_start_page_token: Option<String>,
+            #[serde(default)]
+            changes: Vec<ChangeJson>,
+        }
+        let fields =
+            format!("nextPageToken,newStartPageToken,changes(fileId,removed,changeType,file({FILE_FIELDS}))");
+        let mut out = Vec::new();
+        let mut tok = token.to_string();
+        loop {
+            let mut u = self.url(&self.api, &["changes"])?;
+            u.query_pairs_mut()
+                .append_pair("pageToken", &tok)
+                .append_pair("pageSize", "1000")
+                .append_pair("fields", &fields)
+                .append_pair("includeRemoved", "true")
+                .append_pair("supportsAllDrives", "true")
+                .append_pair("includeItemsFromAllDrives", "true");
+            let c: Changes = self.get_json(u).await?;
+            for ch in c.changes {
+                if ch.change_type.as_deref() == Some("drive") {
+                    continue;
+                }
+                let file = ch.file.map(RemoteFile::from);
+                let Some(file_id) = ch.file_id.or_else(|| file.as_ref().map(|f| f.id.clone())) else {
+                    continue;
+                };
+                out.push(Change {
+                    file_id,
+                    removed: ch.removed,
+                    file,
+                });
+            }
+            if let Some(n) = c.new_start_page_token {
+                return Ok((out, n));
+            }
+            match c.next_page_token {
+                Some(n) if !n.is_empty() => tok = n,
+                _ => return Ok((out, tok)),
             }
         }
     }

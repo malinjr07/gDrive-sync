@@ -125,7 +125,7 @@ async fn sec_010_inputs_validated_in_rust() {
             "{b:?}"
         );
     }
-    assert_eq!(cfg.interval_secs, 30, "rejected settings leave config unchanged");
+    assert_eq!(cfg.interval_secs, 60, "rejected settings leave config unchanged");
 }
 
 #[tokio::test]

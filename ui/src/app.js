@@ -440,7 +440,11 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
       el("p", { class: "hint", text: "When two computers change the same file, the newest version wins. The other version is saved here in a folder named PCNAME-YYYY-MM-DD, with the time it was synced in its file name. Files deleted on Drive are also kept here." }),
     ),
     field("Keep recovered files for (days)", sRetention, "0 keeps them forever."),
-    field("Check for changes every (seconds)", sInterval),
+    field(
+      "Check Google Drive for changes every (seconds)",
+      sInterval,
+      "Each check is one small request to Google's change log. Folders on this computer are checked every 3 seconds.",
+    ),
     el(
       "div",
       { class: "two-col" },
@@ -1033,10 +1037,40 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     }
     ownIntro.textContent = `Google transfers ownership one file at a time: giving away a folder doesn't give away what's inside it. GD Sync handles every item for you, ${own.batch} at a time with a ${own.wait_min}-minute wait in between, so Google's sharing limits aren't hit. Change this in Settings.`;
     if (!own.jobs.length) {
+      jobCards.clear();
       fill(jobsBox, el("p", { class: "muted", text: "No transfers yet." }));
       return;
     }
-    fill(jobsBox, ...own.jobs.map(jobCard));
+    renderJobs(own.jobs);
+  }
+
+  // Transfer cards by job id, with the data they were drawn from. A refresh
+  // only redraws cards whose transfer changed, so an open left-out list keeps
+  // its scroll position (OWN-017).
+  const jobCards = new Map();
+
+  function renderJobs(jobs) {
+    const nodes = jobs.map((j) => {
+      const key = JSON.stringify(j);
+      const old = jobCards.get(j.id);
+      if (old && old.key === key) return old.node;
+      const node = jobCard(j);
+      jobCards.set(j.id, { key, node });
+      return node;
+    });
+    for (const id of [...jobCards.keys()]) {
+      if (!jobs.some((j) => j.id === id)) jobCards.delete(id);
+    }
+    const kids = [...jobsBox.children];
+    const sameOrder = kids.length === jobs.length && kids.every((k, i) => k.dataset.job === jobs[i].id);
+    if (sameOrder) {
+      // Swap only the cards that changed; the others stay where they are.
+      nodes.forEach((n, i) => {
+        if (kids[i] !== n) kids[i].replaceWith(n);
+      });
+    } else {
+      fill(jobsBox, ...nodes);
+    }
   }
 
   async function refreshIncoming() {
@@ -1096,6 +1130,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   const leftOutOpen = new Set();
   const leftOutCache = new Map(); // job id -> Promise of its list
   const leftOutShown = new Map(); // job id -> rows shown
+  const leftOutScroll = new Map(); // job id -> scroll position of the list
   const LEFT_OUT_PAGE = 100;
   const LEFT_OUT_WHY = {
     not_yours: (it) => (it.owner ? `Owned by ${it.owner}` : "Owned by someone else"),
@@ -1106,7 +1141,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
 
   function leftOutBox(j) {
     const n = (x) => Number(x || 0).toLocaleString();
-    const body = el("div", { class: "left-out-body" });
+    const body = el("div", { class: "left-out-body", onscroll: () => leftOutScroll.set(j.id, body.scrollTop) });
     const box = el(
       "details",
       {
@@ -1181,6 +1216,16 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
         : null,
       j.skipped > list.length ? el("p", { class: "muted", text: `Only the first ${n(list.length)} of ${n(j.skipped)} are listed.` }) : null,
     );
+    // A redrawn card starts at the top; put the list back where the user left it.
+    const top = leftOutScroll.get(j.id) || 0;
+    if (top) {
+      body.scrollTop = top;
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (body.isConnected) body.scrollTop = top;
+        });
+      }
+    }
   }
 
   /** Starts a finished transfer again (OWN-018). */

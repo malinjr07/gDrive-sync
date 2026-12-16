@@ -41,7 +41,7 @@ fn set_003_defaults_on_first_run_and_dev_005_stable_device_id() {
     let c = Config::load_or_init(dir.path(), "my-host").unwrap();
     assert_eq!(c.device_name, "my-host");
     assert_eq!(c.recovery_path, dir.path().join("Recovery"));
-    assert_eq!((c.retention_days, c.interval_secs), (30, 30));
+    assert_eq!((c.retention_days, c.interval_secs), (30, 60));
     assert_eq!(c.device_id.len(), 16);
     assert!(c.device_id.chars().all(|ch| ch.is_ascii_hexdigit()));
     let again = Config::load_or_init(dir.path(), "other-host").unwrap();

@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::{self, Clock};
 use crate::config::PairConfig;
-use crate::exclude::Excludes;
+use crate::exclude::{ExcludeRule, Excludes};
 use crate::names::{
     base_name, is_ignored, join_rel, key_of, parent_rel, valid_name, Os, LINK_SUFFIX, PART_SUFFIX,
 };
@@ -275,6 +275,12 @@ impl Progress {
 /// Receives [`Progress`] updates; called often, so it should be cheap.
 pub type ProgressSink = Arc<dyn Fn(Progress) + Send + Sync>;
 
+/// Where a run reads the exceptions the user adds or removes while it is going
+/// (EXC-041): given the pair ID and the rules the run uses now, returns the
+/// pair's current rules when they differ, or `None` when they are the same (or
+/// cannot be read right now).
+pub type LiveExcludes = Arc<dyn Fn(&str, &[ExcludeRule]) -> Option<Vec<ExcludeRule>> + Send + Sync>;
+
 fn report(sink: Option<&ProgressSink>, p: Progress) {
     if let Some(f) = sink {
         f(p);
@@ -370,6 +376,9 @@ pub struct Syncer<R> {
     pub limits: TransferLimits,
     /// Optional progress receiver for the status line.
     pub progress: Option<ProgressSink>,
+    /// Optional source of exceptions changed during a run (EXC-041). Without it a
+    /// run keeps the exceptions it started with.
+    pub live_excludes: Option<LiveExcludes>,
 }
 
 /// Parallel transfer limits.
@@ -643,6 +652,12 @@ impl<R: Remote> Syncer<R> {
         let Ok(st) = PairState::load(&PairState::path_for(&self.state_dir, &pair.id)) else {
             return true;
         };
+        self.local_differs(pair, &st)
+    }
+
+    /// Whether the local folder differs from `st`, the pair's state after its last
+    /// sync (a walk of the folder, no hashing; SCALE-008).
+    pub fn local_differs(&self, pair: &PairConfig, st: &PairState) -> bool {
         if st.last_sync_ms.is_none() {
             return true;
         }
@@ -703,6 +718,7 @@ impl<R: Remote> Syncer<R> {
         let mut run = Run {
             s: self,
             pair,
+            rules: pair.excludes.clone(),
             ex: ex.clone(),
             st,
             local: BTreeMap::new(),
@@ -742,6 +758,8 @@ impl<R: Remote> Syncer<R> {
 struct Run<'a, R> {
     s: &'a Syncer<R>,
     pair: &'a PairConfig,
+    /// The exceptions in use; they can change during the run (EXC-041).
+    rules: Vec<ExcludeRule>,
     ex: Excludes,
     st: PairState,
     local: BTreeMap<String, LocalEntry>,
@@ -759,6 +777,29 @@ struct Run<'a, R> {
 }
 
 impl<R: Remote> Run<'_, R> {
+    /// Whether `rel` is left out by the exceptions as they are now, picking up any
+    /// the user added or removed since the run started (EXC-041). Checked before
+    /// each folder is created and before each file is compared or transferred,
+    /// so nothing newly excluded is created, uploaded, downloaded or deleted.
+    fn excluded_now(&mut self, rel: &str, is_dir: bool) -> bool {
+        if let Some(live) = &self.s.live_excludes {
+            if let Some(rules) = live(&self.pair.id, &self.rules) {
+                self.ex = Excludes::new(&rules, self.s.os);
+                self.rules = rules;
+            }
+        }
+        self.ex.is_excluded(rel, is_dir)
+    }
+
+    /// The relative path behind a key, from whichever side knows it.
+    fn rel_of(&self, k: &str) -> Option<String> {
+        self.local
+            .get(k)
+            .map(|l| l.rel.clone())
+            .or_else(|| self.remote.get(k).map(|r| r.rel.clone()))
+            .or_else(|| self.st.entries.get(k).map(|e| e.rel.clone()))
+    }
+
     fn key(&self, rel: &str) -> String {
         key_of(rel, self.s.os)
     }
@@ -1006,6 +1047,9 @@ impl<R: Remote> Run<'_, R> {
         for (_, rels) in by_depth {
             let mut work: Vec<(String, String)> = Vec::new();
             for rel in rels {
+                if self.excluded_now(&rel, true) {
+                    continue;
+                }
                 let prel = parent_rel(&rel).to_string();
                 if prel.is_empty() {
                     work.push((rel, self.pair.remote_id.clone()));
@@ -1131,6 +1175,9 @@ impl<R: Remote> Run<'_, R> {
         let mut gone_remote = BTreeSet::new(); // folders deleted on Drive
         let mut gone_local = BTreeSet::new(); // folders deleted locally
         for k in &dirs {
+            if self.rel_of(k).is_some_and(|rel| self.excluded_now(&rel, true)) {
+                continue;
+            }
             let l = self.local.get(k).cloned();
             let re = self.remote.get(k).cloned();
             let has_state = self.st.entries.contains_key(k);
@@ -1193,12 +1240,20 @@ impl<R: Remote> Run<'_, R> {
             if i % 50 == 0 {
                 report(sink.as_ref(), Progress::of(Stage::Checking, i as u64, total));
             }
+            if self.rel_of(k).is_some_and(|rel| self.excluded_now(&rel, false)) {
+                continue;
+            }
             self.sync_file(k).await;
         }
         self.run_jobs().await;
 
         // Folders deleted on the other side, deepest first, once empty.
         for k in dirs.iter().rev() {
+            if (gone_remote.contains(k) || gone_local.contains(k))
+                && self.rel_of(k).is_some_and(|rel| self.excluded_now(&rel, true))
+            {
+                continue;
+            }
             if gone_remote.contains(k) {
                 let Some(l) = self.local.get(k).cloned() else {
                     continue;
@@ -1520,7 +1575,14 @@ impl<R: Remote> Run<'_, R> {
             queued: Vec::new(),
         };
         loop {
-            while let Some(size) = queue.front().map(Job::size) {
+            while let Some((size, (path, _, _))) = queue.front().map(|j| (j.size(), j.label())) {
+                // Excluded since it was queued: drop it, untouched on both sides.
+                if self.excluded_now(&path, false) {
+                    queue.pop_front();
+                    prog.total = prog.total.saturating_sub(1);
+                    prog.bytes_total = prog.bytes_total.saturating_sub(size);
+                    continue;
+                }
                 if !limits.admits(running.len(), active_bytes, size) {
                     break;
                 }

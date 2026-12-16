@@ -221,3 +221,106 @@ async fn exc_015_local_change_detection_ignores_excluded_files() {
     e.write("b.txt", "b", r.now_ms() + MINUTE);
     assert!(e.syncer.local_changed(&e.pair));
 }
+
+// ---------- exceptions added while a run is going (EXC-041) ----------
+
+/// Rules for pair "p1" that a test can change while a sync runs, the way the app's
+/// settings change when the user adds an exception mid-run.
+fn live(rules: &std::sync::Arc<std::sync::Mutex<Vec<ExcludeRule>>>) -> gds_core::engine::LiveExcludes {
+    let rules = std::sync::Arc::clone(rules);
+    std::sync::Arc::new(move |pair: &str, current: &[ExcludeRule]| {
+        assert_eq!(pair, "p1");
+        let now = rules.lock().unwrap().clone();
+        (now.as_slice() != current).then_some(now)
+    })
+}
+
+#[tokio::test]
+async fn exc_041_a_folder_excluded_after_the_scan_is_not_created_on_drive() {
+    let drive = FakeRemote::new();
+    let mut a = Env::new(&drive, "pc");
+    a.write("repo/src/main.rs", "fn main() {}", 0);
+    a.write("repo/.git/HEAD", "ref", 0);
+    a.write("repo/.git/objects/aa/blob", "x", 0);
+    std::fs::create_dir_all(a.local("repo/.git/refs/heads")).unwrap();
+    // The run starts with no exceptions (that is what it scanned with); the user
+    // adds ".git" while it is going.
+    let rules = std::sync::Arc::new(std::sync::Mutex::new(vec![rule(
+        ExcludeKind::Folder,
+        "repo/.git",
+    )]));
+    a.syncer.live_excludes = Some(live(&rules));
+    a.sync().await;
+    assert!(drive.find("repo/src/main.rs").is_some());
+    for p in [
+        "repo/.git",
+        "repo/.git/HEAD",
+        "repo/.git/objects",
+        "repo/.git/objects/aa",
+        "repo/.git/refs/heads",
+    ] {
+        assert!(drive.find(p).is_none(), "{p} must not reach Drive");
+    }
+    // The next run has the rule in its settings: nothing changes, nothing is deleted.
+    a.pair.excludes = rules.lock().unwrap().clone();
+    a.sync().await;
+    assert!(a.exists("repo/.git/objects/aa/blob"));
+    assert!(drive.find("repo/.git").is_none());
+}
+
+#[tokio::test]
+async fn exc_041_queued_transfers_of_newly_excluded_files_are_dropped() {
+    let drive = FakeRemote::new();
+    let mut a = Env::new(&drive, "pc");
+    a.write("a.txt", "a", 0);
+    a.write("b.psd", "b", 0);
+    a.write("c.psd", "c", 0);
+    drive.web_put(ROOT, "d.psd", b"d", "Bob");
+    // One transfer at a time, so the rest are still queued when the rule arrives.
+    a.syncer.limits = gds_core::engine::TransferLimits {
+        files: 1,
+        bytes: 0,
+        hard_cap: 1,
+    };
+    let rules = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let r = std::sync::Arc::clone(&rules);
+    a.syncer.progress = Some(std::sync::Arc::new(move |p: gds_core::engine::Progress| {
+        if p.stage == gds_core::engine::Stage::Transferring {
+            *r.lock().unwrap() = vec![rule(ExcludeKind::Extension, "psd")];
+        }
+    }));
+    a.syncer.live_excludes = Some(live(&rules));
+    a.sync().await;
+    let sent: Vec<&str> = ["a.txt", "b.psd", "c.psd"]
+        .into_iter()
+        .filter(|p| drive.find(p).is_some())
+        .collect();
+    assert_eq!(
+        sent.len(),
+        1,
+        "only the transfer already running finishes: {sent:?}"
+    );
+    // Nothing was deleted anywhere, and the next run leaves .psd files alone.
+    a.pair.excludes = rules.lock().unwrap().clone();
+    a.sync().await;
+    assert!(a.exists("b.psd") && a.exists("c.psd"));
+    assert!(drive.find("d.psd").is_some());
+    assert!(!a.exists("d.psd"), "its download was queued, then dropped");
+    assert_eq!(
+        ["a.txt", "b.psd", "c.psd"]
+            .into_iter()
+            .filter(|p| drive.find(p).is_some())
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn exc_041_without_a_live_source_the_run_keeps_its_rules() {
+    let drive = FakeRemote::new();
+    let a = Env::new(&drive, "pc");
+    a.write("x/.git/HEAD", "ref", 0);
+    assert!(a.syncer.live_excludes.is_none());
+    a.sync().await;
+    assert!(drive.find("x/.git/HEAD").is_some());
+}

@@ -71,6 +71,7 @@ impl Env {
             log: Arc::new(move |e| sink.lock().unwrap().push(e)),
             limits: TransferLimits::default(),
             progress: None,
+            live_excludes: None,
         };
         Self {
             dir,

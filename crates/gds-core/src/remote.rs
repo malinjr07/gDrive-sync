@@ -7,6 +7,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 /// Counts the bytes one transfer has moved so far, for per-file progress (UI-018).
 /// Cheap to clone; all clones share one counter.
 #[derive(Debug, Clone, Default)]
@@ -53,7 +55,8 @@ pub const MAX_PROPERTY_BYTES: usize = 124;
 pub type Props = BTreeMap<String, String>;
 
 /// Metadata of one Drive item.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RemoteFile {
     /// Drive file ID.
     pub id: String,
@@ -103,6 +106,17 @@ impl RemoteFile {
     pub fn is_google_native(&self) -> bool {
         self.mime_type.starts_with(GOOGLE_APPS_PREFIX) && !self.is_folder()
     }
+}
+
+/// One entry of Drive's change log (`changes.list`), oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// The item that changed.
+    pub file_id: String,
+    /// Deleted for good, or the user lost access to it.
+    pub removed: bool,
+    /// Its state now, when it was not removed (a trashed item has `trashed` set).
+    pub file: Option<RemoteFile>,
 }
 
 /// Errors from the remote store.

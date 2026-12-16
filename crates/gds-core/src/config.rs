@@ -250,7 +250,7 @@ impl Config {
                     },
                     recovery_path: dir.join("Recovery"),
                     retention_days: 30,
-                    interval_secs: 30,
+                    interval_secs: 60,
                     accounts: Vec::new(),
                     pairs: Vec::new(),
                     parallel_files: default_parallel_files(),

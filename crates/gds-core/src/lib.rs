@@ -11,6 +11,7 @@ pub mod names;
 pub mod ownership;
 pub mod recovery;
 pub mod remote;
+pub mod remote_index;
 pub mod state;
 
 #[cfg(any(test, feature = "test-util"))]

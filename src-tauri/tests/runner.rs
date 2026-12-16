@@ -9,7 +9,7 @@ use std::sync::Arc;
 use gd_sync_lib::runner::{ChangeFeed, Runner};
 use gds_core::config::{Config, MissingSide, PairConfig};
 use gds_core::engine::{Action, Event};
-use gds_core::remote::{Props, Remote, RemoteError, RemoteFile};
+use gds_core::remote::{Change, Props, Remote, RemoteError, RemoteFile};
 use gds_core::testing::{FakeRemote, ROOT};
 
 #[derive(Clone)]
@@ -20,10 +20,11 @@ struct WithChanges {
 
 impl ChangeFeed for WithChanges {
     async fn start_token(&self) -> Result<String, RemoteError> {
-        Ok("t0".into())
+        Ok(self.inner.start_token())
     }
-    async fn changes_since(&self, _t: &str) -> Result<(usize, String), RemoteError> {
-        Ok((self.pending.swap(0, Ordering::SeqCst), "t1".into()))
+    async fn changes_list(&self, t: &str) -> Result<(Vec<Change>, String), RemoteError> {
+        self.pending.store(0, Ordering::SeqCst);
+        Ok(self.inner.changes_since(t))
     }
     async fn folder_path(&self, id: &str) -> Result<Vec<String>, RemoteError> {
         // Walk up through the fake Drive; its root plays "My Drive".
@@ -385,4 +386,82 @@ async fn ui_020_global_pause_stops_every_folder() {
     runner.cycle(true).await;
     assert_eq!(runner.status()["p1"].state, "paused");
     assert!(!dir.path().join("mirror/a.txt").exists());
+}
+
+#[tokio::test]
+async fn scale_008_local_checks_do_not_call_drive() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = one_pair(dir.path());
+    let fake = FakeRemote::new();
+    fake.web_put(ROOT, "a.txt", b"a", "Alice");
+    let remote = WithChanges {
+        inner: fake.clone(),
+        pending: Arc::new(AtomicUsize::new(0)),
+    };
+    let runner = Runner::new(data, remote);
+    runner.cycle(false).await;
+    let mirror = dir.path().join("mirror");
+    assert!(mirror.join("a.txt").exists());
+    let (lists, ops) = (fake.list_calls(), fake.op_count());
+
+    // Nothing new locally: a local pass makes no Drive call at all.
+    runner.local_pass().await;
+    assert_eq!((fake.list_calls(), fake.op_count()), (lists, ops));
+
+    // A change on Drive waits for the next Drive check.
+    fake.web_put(ROOT, "web.txt", b"w", "Alice");
+    runner.local_pass().await;
+    assert!(!mirror.join("web.txt").exists());
+
+    // A new local file is uploaded at the next local pass, without listing Drive.
+    // (Written a minute ago: files still being written are left for the next pass.)
+    std::fs::write(mirror.join("local.txt"), "l").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(mirror.join("local.txt"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
+    runner.local_pass().await;
+    assert_eq!(fake.text("local.txt").as_deref(), Some("l"));
+    assert_eq!(fake.list_calls(), lists);
+
+    // The Drive check brings the web change, still without listing.
+    runner.cycle(false).await;
+    assert!(mirror.join("web.txt").exists());
+    assert_eq!(fake.list_calls(), lists);
+    assert!(
+        mirror.join("local.txt").exists(),
+        "its own upload is not taken for a deletion"
+    );
+}
+
+#[tokio::test]
+async fn scale_009_the_drive_tree_is_kept_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = one_pair(dir.path());
+    let fake = FakeRemote::new();
+    let sub = fake.add_folder(ROOT, "Sub");
+    fake.web_put(&sub, "a.txt", b"a", "Alice");
+    let remote = || WithChanges {
+        inner: fake.clone(),
+        pending: Arc::new(AtomicUsize::new(0)),
+    };
+    let first = Runner::new(data.clone(), remote());
+    first.cycle(true).await; // a forced pass also saves the tree
+    assert!(dir.path().join("mirror/Sub/a.txt").exists());
+    assert!(data.join("drive-tree.json").exists());
+    let lists = fake.list_calls();
+    drop(first);
+
+    // A change made while the app was closed is picked up from the change log.
+    fake.web_put(&sub, "b.txt", b"b", "Alice");
+    let second = Runner::new(data, remote());
+    second.cycle(false).await;
+    assert!(dir.path().join("mirror/Sub/b.txt").exists());
+    assert_eq!(
+        fake.list_calls(),
+        lists,
+        "no folder listed again after the restart"
+    );
 }

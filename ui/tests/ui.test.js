@@ -1,5 +1,5 @@
 // UI tests. IDs refer to docs/test-catalogue.md.
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from "vitest";
 import { createApp, progressText, fmtBytes, etaText } from "../src/app.js";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -1231,6 +1231,56 @@ describe("OWN-017 / OWN-018 left-out items and Send again", () => {
     box.dispatchEvent(new Event("toggle"));
     await flush();
     expect(box.textContent).toContain("Only the first 2,000 of 2,500 are listed.");
+  });
+
+  it("refreshing does not redraw an unchanged transfer, so the open list keeps its scroll position", async () => {
+    // jsdom has no layout, so give elements a scrollTop that remembers its value.
+    const saved = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
+    const tops = new WeakMap();
+    Object.defineProperty(Element.prototype, "scrollTop", {
+      configurable: true,
+      get() {
+        return tops.get(this) || 0;
+      },
+      set(v) {
+        tops.set(this, v);
+      },
+    });
+    onTestFinished(() => {
+      if (saved) Object.defineProperty(Element.prototype, "scrollTop", saved);
+      else delete Element.prototype.scrollTop;
+    });
+    let jobs = [done(), done({ id: "j2", status: "running", done: 10, left: 5 })];
+    const api = fakeApi(() => baseState());
+    api.getOwnership.mockImplementation(async () => ({ batch: 1000, wait_min: 10, jobs }));
+    api.getLeftOut.mockResolvedValue(items(300));
+    await openTab(api);
+    const card = $("[data-job='j1']");
+    const box = $("[data-left-out='j1']");
+    box.open = true;
+    box.dispatchEvent(new Event("toggle"));
+    await flush();
+    const body = box.querySelector(".left-out-body");
+    body.scrollTop = 420;
+    body.dispatchEvent(new Event("scroll"));
+
+    jobs = [done(), done({ id: "j2", status: "running", done: 11, left: 4 })];
+    await app.refresh();
+    await flush();
+    expect($("[data-job='j1']")).toBe(card); // same element, not redrawn
+    expect(body.isConnected).toBe(true);
+    expect(body.scrollTop).toBe(420);
+    expect($("[data-job='j2']").textContent).toContain("11"); // the running one did update
+
+    // If the transfer itself changes, the redrawn list goes back to where it was.
+    jobs = [done({ already_offered: 5 }), jobs[1]];
+    await app.refresh();
+    await flush();
+    const redrawn = $("[data-left-out='j1'] .left-out-body");
+    expect(redrawn).not.toBe(body);
+    expect($("[data-left-out='j1']").open).toBe(true);
+    expect(redrawn.scrollTop).toBe(420);
+    expect(api.getLeftOut).toHaveBeenCalledTimes(1);
   });
 
   it("explains that transfers from before this version have no list", async () => {

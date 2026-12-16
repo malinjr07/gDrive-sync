@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use md5::{Digest, Md5};
 
-use crate::remote::{Meter, Props, Remote, RemoteError, RemoteFile, FOLDER_MIME, SHORTCUT_MIME};
+use crate::remote::{Change, Meter, Props, Remote, RemoteError, RemoteFile, FOLDER_MIME, SHORTCUT_MIME};
 
 /// Root folder ID of every fake Drive.
 pub const ROOT: &str = "root";
@@ -32,6 +32,8 @@ struct Inner {
     transfer_yields: usize,
     inflight: usize,
     max_inflight: usize,
+    /// The files at each change-log position handed out (the position is the index).
+    snapshots: Vec<BTreeMap<String, RemoteFile>>,
 }
 
 /// A future that stays pending (waking itself) for `n` yields and at least
@@ -121,6 +123,56 @@ impl FakeRemote {
             .values()
             .find(|f| !f.trashed && f.parents.first().map(String::as_str) == Some(parent) && f.name == name)
             .map(|f| f.id.clone())
+    }
+
+    /// Current position of the change log, like `changes.getStartPageToken`.
+    pub fn start_token(&self) -> String {
+        let mut g = self.inner.lock().unwrap();
+        let snap = g.files.clone();
+        g.snapshots.push(snap);
+        (g.snapshots.len() - 1).to_string()
+    }
+
+    /// Like `changes.list`: one change for every item that differs from what it was
+    /// at `token` (a trashed item comes with `trashed` set, an item gone for good as
+    /// removed), oldest first, and the new position.
+    pub fn changes_since(&self, token: &str) -> (Vec<Change>, String) {
+        let then = {
+            let g = self.inner.lock().unwrap();
+            token
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| g.snapshots.get(i).cloned())
+                .unwrap_or_default()
+        };
+        let next = self.start_token();
+        let g = self.inner.lock().unwrap();
+        let now = g.snapshots.last().cloned().unwrap_or_default();
+        let mut out: Vec<(i64, Change)> = Vec::new();
+        for (id, f) in &now {
+            if then.get(id) != Some(f) {
+                out.push((
+                    f.modified_ms,
+                    Change {
+                        file_id: id.clone(),
+                        removed: false,
+                        file: Some(f.clone()),
+                    },
+                ));
+            }
+        }
+        for id in then.keys().filter(|id| !now.contains_key(*id)) {
+            out.push((
+                i64::MAX,
+                Change {
+                    file_id: id.clone(),
+                    removed: true,
+                    file: None,
+                },
+            ));
+        }
+        out.sort_by_key(|(t, _)| *t);
+        (out.into_iter().map(|(_, c)| c).collect(), next)
     }
 
     /// Adds a folder (as if made on the web) and returns its ID.

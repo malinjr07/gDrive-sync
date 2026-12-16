@@ -643,3 +643,52 @@ async fn net_019_network_errors_include_the_cause() {
     assert!(msg.contains(": "), "cause missing from {msg:?}");
     assert!(!msg.contains("127.0.0.1:9/"), "no URLs in messages: {msg:?}");
 }
+
+#[tokio::test]
+async fn scale_007_change_log_brings_each_items_details() {
+    let (server, client, _) = setup().await;
+    let mut trashed = file_json("t", "old.txt");
+    trashed["trashed"] = json!(true);
+    Mock::given(path("/drive/v3/changes"))
+        .and(query_param("pageToken", "t1"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"nextPageToken": "t2", "changes": [
+                {"fileId": "a", "removed": false, "changeType": "file", "file": file_json("a", "a.txt")},
+                {"fileId": "gone", "removed": true, "changeType": "file"}
+            ]})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/drive/v3/changes"))
+        .and(query_param("pageToken", "t2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"newStartPageToken": "t3", "changes": [
+                {"fileId": "t", "removed": false, "changeType": "file", "file": trashed},
+                {"driveId": "sd1", "removed": false, "changeType": "drive"}
+            ]}),
+        ))
+        .mount(&server)
+        .await;
+    let (changes, next) = client.changes_list("t1").await.unwrap();
+    assert_eq!(next, "t3");
+    assert_eq!(changes.len(), 3, "the shared drive's own change is skipped");
+    let a = changes[0].file.as_ref().unwrap();
+    assert_eq!(
+        (a.name.as_str(), a.md5.as_deref(), a.size),
+        ("a.txt", Some("5d41402abc4b2a76b9719d911017c592"), 5)
+    );
+    assert_eq!(a.parents, vec!["root".to_string()]);
+    assert!(changes[1].removed && changes[1].file.is_none());
+    assert!(changes[2].file.as_ref().unwrap().trashed);
+
+    let req = &server.received_requests().await.unwrap()[0];
+    let q: std::collections::HashMap<String, String> = req.url.query_pairs().into_owned().collect();
+    assert!(
+        q["fields"].contains("changes(fileId,removed,changeType,file(id,name,mimeType,md5Checksum"),
+        "{}",
+        q["fields"]
+    );
+    assert_eq!(q["includeRemoved"], "true");
+    assert_eq!(q["includeItemsFromAllDrives"], "true");
+    assert_eq!(q["pageSize"], "1000");
+}

@@ -11,6 +11,32 @@
   own that aren't offered to the recipient yet, so nobody gets a second request for the same item;
   the card shows how many were already offered. An accept takes whatever is still offered to you.
 
+### Fewer calls to Google Drive
+
+- **Drive folders are listed once, then kept current from Drive's change log.** Before, any change
+  anywhere in your Drive (even GD Sync's own uploads), and a timer every 10 minutes, made every
+  mirrored folder list all of its Drive folders again: thousands of calls for a large tree. Now GD Sync
+  keeps a saved copy of each mirrored Drive tree and reads Google's change log, which lists exactly the
+  items that changed, with their details. Only folders with real changes sync, changes elsewhere in
+  your Drive are ignored, and GD Sync's own uploads don't wake anything. The saved tree survives
+  restarts; every folder is still listed in full once a day as a safety check.
+- **This computer's folders are checked every 3 seconds** (3 seconds after the last check finished),
+  without any call to Drive unless something changed. A local change uploads right away, without
+  listing Drive.
+- **Google Drive is checked every 60 seconds** by default (Settings → *Check Google Drive for changes
+  every*): one small change-log request per account. Folders that hit an error retry at that pace,
+  not every few seconds.
+
+### Fixed
+
+- **An exception added during a sync was ignored until that sync finished.** A sync reads a folder's
+  exceptions when it starts; one added while it was running (for example a `.git` folder spotted
+  during a long first sync) did not stop that run from creating the folder's subfolders on Drive and
+  uploading its files. A running sync now checks the current exceptions before each folder it
+  creates and each file it compares or transfers, so a new exception takes effect at once.
+- **The "left out" list of a transfer jumped back to the top** every few seconds. A refresh now only
+  redraws transfers that changed, and a redrawn list keeps its scroll position.
+
 
 ## 0.4.1 (2026-12-10)
 

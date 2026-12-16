@@ -1,11 +1,11 @@
 //! The background loop: checks every enabled pair on a timer or on demand,
 //! keeps per-pair status and the activity log.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,17 +19,21 @@ use gds_core::engine::{
 };
 use gds_core::names::Os;
 use gds_core::recovery::clean_recovery;
-use gds_core::remote::{Remote, RemoteError};
+use gds_core::remote::{Change, Remote, RemoteError};
+use gds_core::remote_index::{Indexed, RemoteIndex};
+use gds_core::state::PairState;
 use gds_drive::client::{DriveClient, TokenProvider};
 use serde::{Deserialize, Serialize};
 
-/// Tells whether anything changed on Drive since the last check.
+/// Drive's change log: what changed since the last check, item by item.
 pub trait ChangeFeed: Send + Sync {
     /// Current position of the feed.
     fn start_token(&self) -> impl Future<Output = Result<String, RemoteError>> + Send;
-    /// Number of changes since `token` and the new position.
-    fn changes_since(&self, token: &str)
-        -> impl Future<Output = Result<(usize, String), RemoteError>> + Send;
+    /// The changes since `token`, with each item's details, and the new position.
+    fn changes_list(
+        &self,
+        token: &str,
+    ) -> impl Future<Output = Result<(Vec<Change>, String), RemoteError>> + Send;
     /// Where a Drive folder sits, top first (e.g. My Drive › Work › Reels).
     fn folder_path(&self, id: &str) -> impl Future<Output = Result<Vec<String>, RemoteError>> + Send;
 }
@@ -38,8 +42,8 @@ impl<T: TokenProvider + 'static> ChangeFeed for DriveClient<T> {
     async fn start_token(&self) -> Result<String, RemoteError> {
         self.changes_start_token().await
     }
-    async fn changes_since(&self, token: &str) -> Result<(usize, String), RemoteError> {
-        DriveClient::changes_since(self, token).await
+    async fn changes_list(&self, token: &str) -> Result<(Vec<Change>, String), RemoteError> {
+        DriveClient::changes_list(self, token).await
     }
     async fn folder_path(&self, id: &str) -> Result<Vec<String>, RemoteError> {
         DriveClient::folder_path(self, id).await
@@ -75,7 +79,42 @@ pub struct ActivityPage {
 pub const MAX_EVENTS: usize = 3000;
 /// Least time between two progress-driven UI refreshes.
 const PROGRESS_EVERY: Duration = Duration::from_millis(700);
-const FULL_SYNC_EVERY: Duration = Duration::from_secs(600);
+/// How long after a local check finishes the next one starts (SCALE-008).
+pub const LOCAL_CHECK_EVERY: Duration = Duration::from_secs(3);
+/// How often every Drive folder is listed again in full, in case the saved Drive
+/// tree missed something (SCALE-009). Between full listings Drive's change log
+/// keeps it current.
+pub const FULL_LIST_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Least time between two saves of the Drive tree to disk.
+const INDEX_SAVE_EVERY: Duration = Duration::from_secs(300);
+
+/// Where an account's Drive tree is saved.
+fn index_file(data_dir: &Path, account: Option<&str>) -> PathBuf {
+    match account {
+        Some(a) => {
+            let safe: String = a
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            data_dir.join(format!("drive-tree-{safe}.json"))
+        }
+        None => data_dir.join("drive-tree.json"),
+    }
+}
+
+/// When a file was last written, and its size: tells whether it changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp(Option<(std::time::SystemTime, u64)>);
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        Self(
+            fs::metadata(path)
+                .ok()
+                .map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len())),
+        )
+    }
+}
 
 /// In-memory activity ring plus an append-only JSON-lines file.
 pub struct EventLog {
@@ -188,7 +227,7 @@ pub struct Shared {
 impl Shared {
     /// Opens the activity log and the conflict list in `data_dir`.
     #[must_use]
-    pub fn open(data_dir: &std::path::Path, pairs: &[PairConfig]) -> Self {
+    pub fn open(data_dir: &Path, pairs: &[PairConfig]) -> Self {
         Self {
             log: Arc::new(EventLog::open(data_dir.join("activity.log"))),
             conflicts: Arc::new(ConflictStore::open(data_dir, pairs)),
@@ -228,8 +267,17 @@ pub struct Runner<R> {
     status: Statuses,
     log: Arc<EventLog>,
     conflicts: Arc<ConflictStore>,
-    token: tokio::sync::Mutex<Option<String>>,
-    last_full: Mutex<HashMap<String, Instant>>,
+    /// The saved Drive tree of the mirrored folders and its change-log position.
+    index: Arc<Mutex<RemoteIndex>>,
+    index_path: Mutex<PathBuf>,
+    /// When Drive's change log was last read, the tree was last listed in full, and
+    /// last saved.
+    last_poll: Mutex<Option<Instant>>,
+    last_full_list: Mutex<Option<Instant>>,
+    last_index_save: Mutex<Option<Instant>>,
+    /// Each pair's sync state as last read, with the file stamp it was read at, so
+    /// a local check every few seconds does not re-read it (SCALE-008).
+    baselines: Mutex<HashMap<String, (FileStamp, Arc<PairState>)>>,
     last_clean: Mutex<Option<Instant>>,
     busy: tokio::sync::Mutex<()>,
     wake: tokio::sync::Notify,
@@ -296,15 +344,20 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
         cfg: Arc<tokio::sync::Mutex<Config>>,
         shared: Shared,
     ) -> Self {
+        let tree = index_file(&data_dir, None);
         Self {
             conflicts: shared.conflicts,
+            index: Arc::new(Mutex::new(RemoteIndex::load(&tree))),
+            index_path: Mutex::new(tree),
             data_dir,
             remote,
             cfg,
             status: shared.status,
             log: shared.log,
-            token: tokio::sync::Mutex::new(None),
-            last_full: Mutex::new(HashMap::new()),
+            last_poll: Mutex::new(None),
+            last_full_list: Mutex::new(None),
+            last_index_save: Mutex::new(None),
+            baselines: Mutex::new(HashMap::new()),
             last_clean: Mutex::new(None),
             busy: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
@@ -319,6 +372,13 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
     #[must_use]
     pub fn account(mut self, id: &str) -> Self {
         self.account = Some(id.to_string());
+        let path = index_file(&self.data_dir, Some(id));
+        if let Ok(mut g) = self.index.lock() {
+            *g = RemoteIndex::load(&path);
+        }
+        if let Ok(mut g) = self.index_path.lock() {
+            *g = path;
+        }
         self
     }
 
@@ -421,22 +481,153 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
         (self.on_change)();
     }
 
-    /// Loops forever: one cycle, then wait for the interval or a wake-up.
+    /// Loops forever: checks this computer's folders [`LOCAL_CHECK_EVERY`] after the
+    /// last check finished, and Drive's change log every `interval_secs` (SCALE-008).
+    /// "Sync now" and other wake-ups check both at once.
     pub async fn run_forever(self: Arc<Self>) {
         self.force.store(true, Ordering::SeqCst);
         loop {
             let force = self.force.swap(false, Ordering::SeqCst);
-            self.cycle(force).await;
             let secs = self.cfg.lock().await.interval_secs.max(10);
+            let drive_due = force
+                || self
+                    .last_poll
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(u64::from(secs)));
+            self.check(force, drive_due).await;
             tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs(u64::from(secs))) => {}
+                () = tokio::time::sleep(LOCAL_CHECK_EVERY) => {}
                 () = self.wake.notified() => {}
             }
         }
     }
 
-    /// One pass over all pairs. With `force`, every enabled pair is fully synced.
+    /// One pass over all pairs that also reads Drive's change log. With `force`,
+    /// every enabled pair is synced.
     pub async fn cycle(&self, force: bool) {
+        self.check(force, true).await;
+    }
+
+    /// One pass over this computer's folders only, as the background loop does
+    /// between Drive checks: no call to Drive unless something changed locally.
+    pub async fn local_pass(&self) {
+        self.check(false, false).await;
+    }
+
+    /// Reads Drive's change log into the saved Drive tree. Returns the mirrored
+    /// folders with something new on Drive, or `None` when every folder has to be
+    /// looked at (first run, a full listing is due, or the log could not be used).
+    async fn poll_drive(&self, roots: &HashSet<&str>) -> Option<BTreeSet<String>> {
+        if let Ok(mut g) = self.last_poll.lock() {
+            *g = Some(Instant::now());
+        }
+        let token = self.index.lock().ok().and_then(|g| g.token.clone());
+        let full_due = match self.last_full_list.lock().ok().and_then(|g| *g) {
+            Some(t) => t.elapsed() >= FULL_LIST_EVERY,
+            // A tree saved before a restart counts from now.
+            None => {
+                let saved = token.is_some() && self.index.lock().is_ok_and(|g| !g.is_empty());
+                if saved {
+                    if let Ok(mut g) = self.last_full_list.lock() {
+                        *g = Some(Instant::now());
+                    }
+                }
+                !saved
+            }
+        };
+        let Some(token) = token.filter(|_| !full_due) else {
+            // Start from the current position *before* listing, so nothing that
+            // changes while the folders are listed is missed.
+            let t = self.remote.start_token().await.ok();
+            if let Ok(mut g) = self.index.lock() {
+                g.clear();
+                g.token = t;
+            }
+            if let Ok(mut g) = self.last_full_list.lock() {
+                *g = Some(Instant::now());
+            }
+            return None;
+        };
+        match self.remote.changes_list(&token).await {
+            Ok((changes, next)) => {
+                let mut g = self.index.lock().ok()?;
+                let applied = g.apply(&changes, roots);
+                g.token = Some(next);
+                Some(applied.roots)
+            }
+            // Offline or Drive busy: try again at the next poll.
+            Err(RemoteError::Network(_) | RemoteError::RateLimited(_) | RemoteError::Auth(_)) => {
+                Some(BTreeSet::new())
+            }
+            // The position is no longer usable: start over with a full listing.
+            Err(_) => {
+                let t = self.remote.start_token().await.ok();
+                if let Ok(mut g) = self.index.lock() {
+                    g.clear();
+                    g.token = t;
+                }
+                None
+            }
+        }
+    }
+
+    /// Whether `p` changed on this computer since its last sync. The pair's saved
+    /// state is read again only when its file changed.
+    fn local_changed(&self, syncer: &Syncer<Indexed<R>>, p: &PairConfig) -> bool {
+        let path = PairState::path_for(&self.data_dir, &p.id);
+        let stamp = FileStamp::of(&path);
+        let cached = self.baselines.lock().ok().and_then(|g| {
+            g.get(&p.id)
+                .filter(|(s, _)| *s == stamp)
+                .map(|(_, st)| Arc::clone(st))
+        });
+        let st = match cached {
+            Some(st) => st,
+            None => {
+                let Ok(st) = PairState::load(&path) else {
+                    return true;
+                };
+                let st = Arc::new(st);
+                if let Ok(mut g) = self.baselines.lock() {
+                    g.insert(p.id.clone(), (stamp, Arc::clone(&st)));
+                }
+                st
+            }
+        };
+        syncer.local_differs(p, &st)
+    }
+
+    /// Saves the Drive tree when it changed, at most every few minutes.
+    fn save_index(&self, now: bool) {
+        let due = now
+            || self
+                .last_index_save
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .is_none_or(|t| t.elapsed() >= INDEX_SAVE_EVERY);
+        if !due {
+            return;
+        }
+        let path = self.index_path.lock().map(|g| g.clone()).unwrap_or_default();
+        if let Ok(mut g) = self.index.lock() {
+            if g.is_dirty() {
+                if let Err(e) = g.save(&path) {
+                    tracing::warn!("could not save the Drive folder tree: {e}");
+                }
+            }
+        }
+        if let Ok(mut g) = self.last_index_save.lock() {
+            *g = Some(Instant::now());
+        }
+    }
+
+    /// One pass over all pairs. Local folders are always checked; Drive's change
+    /// log only when `drive_due`. A pair syncs when something changed on its side
+    /// of things, and every sync takes Drive's folders from the saved tree.
+    async fn check(&self, force: bool, drive_due: bool) {
         let _busy = self.busy.lock().await;
         let cfg = self.cfg.lock().await.clone();
         let pairs: Vec<PairConfig> = cfg.pairs.iter().filter(|p| self.owns(p)).cloned().collect();
@@ -462,30 +653,21 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
         }
         self.clean_recovery_hourly(&cfg);
 
-        let mut remote_dirty = force;
-        {
-            let mut tok = self.token.lock().await;
-            match tok.clone() {
-                None => {
-                    if let Ok(t) = self.remote.start_token().await {
-                        *tok = Some(t);
-                    }
-                    remote_dirty = true;
-                }
-                Some(t) => match self.remote.changes_since(&t).await {
-                    Ok((n, next)) => {
-                        *tok = Some(next);
-                        remote_dirty |= n > 0;
-                    }
-                    Err(_) => remote_dirty = true,
-                },
-            }
+        // Which pairs have something new on Drive: `None` means all of them.
+        let mut woke: Option<BTreeSet<String>> = Some(BTreeSet::new());
+        if drive_due {
+            let roots: HashSet<&str> = pairs.iter().map(|p| p.remote_id.as_str()).collect();
+            woke = self.poll_drive(&roots).await;
         }
+        if force {
+            woke = None;
+        }
+        let remote_dirty = |p: &PairConfig| woke.as_ref().is_none_or(|w| w.contains(&p.remote_id));
 
         let sink = Arc::clone(&self.log);
         let conflicts = Arc::clone(&self.conflicts);
         let mut syncer = Syncer {
-            remote: self.remote.clone(),
+            remote: Indexed::new(self.remote.clone(), Arc::clone(&self.index)),
             device_id: cfg.device_id.clone(),
             device_name: cfg.device_name.clone(),
             recovery_root: cfg.recovery_path.clone(),
@@ -505,6 +687,16 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                 hard_cap: 100,
             },
             progress: None,
+            // Exceptions added while a run is going apply at once (EXC-041). If the
+            // settings are busy being saved, the run checks again at the next item.
+            live_excludes: Some({
+                let cfg = Arc::clone(&self.cfg);
+                Arc::new(move |id: &str, current: &[gds_core::exclude::ExcludeRule]| {
+                    let c = cfg.try_lock().ok()?;
+                    let now = &c.pairs.iter().find(|p| p.id == id)?.excludes;
+                    (now.as_slice() != current).then(|| now.clone())
+                })
+            }),
         };
 
         for p in &pairs {
@@ -531,17 +723,12 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                 });
             }
             let st = self.status().get(&p.id).cloned().unwrap_or_default();
-            let stale = self
-                .last_full
-                .lock()
-                .ok()
-                .and_then(|g| g.get(&p.id).copied())
-                .is_none_or(|t| t.elapsed() > FULL_SYNC_EVERY);
-            let needed = remote_dirty
-                || st.state != "idle"
+            // A folder that ended in an error is retried with the Drive checks, not
+            // every few seconds.
+            let needed = remote_dirty(p)
+                || (st.state != "idle" && drive_due)
                 || st.last_sync_ms.is_none()
-                || stale
-                || syncer.local_changed(p);
+                || self.local_changed(&syncer, p);
             if !needed {
                 continue;
             }
@@ -549,10 +736,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             syncer.progress = Some(self.progress_sink(&p.id));
             let result = syncer.sync_pair(p).await;
             self.set_status(&p.id, |s| s.progress = None);
-            if let Ok(mut g) = self.last_full.lock() {
-                g.insert(p.id.clone(), Instant::now());
-            }
-            if result.is_ok() && (remote_dirty || p.remote_path.is_empty()) {
+            if result.is_ok() && (remote_dirty(p) || p.remote_path.is_empty()) {
                 self.refresh_path(p).await;
             }
             match result {
@@ -610,6 +794,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                 }
             }
         }
+        self.save_index(force);
     }
 
     /// What a waiting folder says while its account is signed out.

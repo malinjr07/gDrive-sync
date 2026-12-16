@@ -261,7 +261,7 @@ after 7 days).
 | OWN-014 | The app runs one job at a time in the background, keeps them on disk, and allows removing only finished, failed, cancelled or paused jobs | integration | `src-tauri` ownership tests |
 | OWN-015 | Ownership tab: give a folder (owned folders only; email; "This folder only" / "Folder and everything inside" confirmation, server errors shown in the dialog), offers to accept with the same two choices, and per-transfer progress, next batch time, failures, Pause / Resume / Cancel / Remove | ui | ui.test.js |
 | OWN-016 | End to end with two real personal Google accounts: give a 3-level folder with 1500 files, accept everything on the other account, check owners in Drive; check the emails received | manual | checklist |
-| OWN-017 | Left-out items are listed with name, owner and why (not yours / already the recipient's / already yours / not offered to you), up to 2,000 per transfer with the full count always kept; the Ownership tab loads the list only when opened, shows 100 at a time, keeps it open across refreshes and opens each item in Drive as the right account | unit + ui | `gds-core` ownership tests, ui.test.js |
+| OWN-017 | Left-out items are listed with name, owner and why (not yours / already the recipient's / already yours / not offered to you), up to 2,000 per transfer with the full count always kept; the Ownership tab loads the list only when opened, shows 100 at a time, keeps it open and scrolled where the user left it across refreshes (unchanged transfer cards are not redrawn) and opens each item in Drive as the right account | unit + ui | `gds-core` ownership tests, ui.test.js |
 | OWN-018 | Send again / Accept again on a finished, failed or cancelled transfer (after a confirmation) starts a new transfer of the same folder, person, scope and account; a send skips items already offered to the recipient (read from the item's permissions), so only items you own that were not offered yet get a request; an accept takes only what is still offered; not allowed while the folder is already being transferred | unit + integration + ui | `gds-core` and `gds-drive` ownership tests, ui.test.js |
 | NET-022 | Drive quota units are counted per request (read 5, list 100, edit 50, download 200) and one client stays under 250,000 units per rolling minute (Google allows 325,000 per user), waiting instead of going over; sync and ownership share the budget | integration | gds-drive tests/ownership.rs |
 
@@ -294,7 +294,7 @@ after 7 days).
 
 | ID | Test | Type | Where |
 |---|---|---|---|
-| PERF-001 | Idle check with no changes does not list Drive (uses the changes feed) and does not re-hash files | integration | `src-tauri` runner tests |
+| PERF-001 | Idle check with no changes does not list Drive (uses the change log and the saved Drive tree, SCALE-001) and does not re-hash files | integration | `src-tauri` runner tests |
 | PERF-002 | Unchanged files are not re-hashed on each run (size + mtime fast path) | integration | engine.rs |
 | PERF-003 | 2,000-file first sync finishes under 10 s against the fake Drive | integration | engine.rs (SYNC-027) |
 | PERF-004 | Idle memory under 150 MB and CPU near 0% with 3 pairs | manual | checklist |
@@ -303,6 +303,20 @@ after 7 days).
 | PERF-007 | Progress is reported for every stage (scan, list, folders, check, transfer) in order, with file and byte counts; UI refreshes are throttled (~0.7 s) and progress clears after the run | integration | progress.rs, `src-tauri` runner tests |
 | PERF-008 | The Drive tree is listed one depth level at a time, 10 folders at once, and a deep and wide tree is listed completely | integration | progress.rs |
 | PERF-009 | Folders that exist only locally are created on Drive level by level, 8 at once, each exactly once, before any upload is queued; a second device mirrors the tree | integration | progress.rs |
+
+## 10b. Fewer Drive calls (saved Drive tree + change log)
+
+| ID | Test | Type | Where |
+|---|---|---|---|
+| SCALE-001 | Each Drive folder is listed once; after that Drive's change log keeps the saved tree current: a new, edited, renamed or trashed file on Drive syncs with no folder listing, and a folder made on the web is listed once (only that folder) | integration | `gds-core` remote_index tests |
+| SCALE-002 | GD Sync's own uploads and new folders go into the saved tree at once (a local check right after never mistakes them for deletions), and when the change log reports them they wake nothing | integration | `gds-core` remote_index tests |
+| SCALE-003 | Changes elsewhere in Drive (outside every mirrored folder) are ignored | integration | `gds-core` remote_index tests |
+| SCALE-004 | A folder moved out of a mirrored folder is gone locally; moved back in, its contents are listed again; a trashed folder takes its contents with it | integration | `gds-core` remote_index tests |
+| SCALE-005 | The saved tree and its change-log position survive a restart (no folder listed again); a damaged or missing file means listing again, never a wrong tree | integration | `gds-core` remote_index tests |
+| SCALE-006 | Change-log rules: same details = nothing to do; new details, removal, trash, rename of the mirrored folder itself wake that folder only | unit | `gds-core` remote_index tests |
+| SCALE-007 | The Drive client reads the change log with every item's full details (same fields as a listing), follows pages, includes removed items and shared drives, skips changes to a shared drive itself | integration | `gds-drive` client tests |
+| SCALE-008 | This computer's folders are checked 3 s after the last check finished, with no Drive call unless something changed locally; a local change uploads without listing Drive; Drive's change log is read every `interval_secs` (default 60) | integration | `src-tauri` runner tests |
+| SCALE-009 | The saved tree is kept across restarts by the runner; changes made while the app was closed come from the change log; every folder is listed in full once a day or when the change log can't be used | integration | `src-tauri` runner tests |
 
 ## 11. Code quality and maintainability (ISO 25010: maintainability)
 
@@ -362,6 +376,7 @@ after 7 days).
 | EXC-030 | Exceptions dialog: list, folders and files are picked (not typed), cancelling changes nothing, an outside pick shows an alert and adds nothing, file types/names typed, remove, Done closes | ui | ui.test.js (UI-040) |
 | EXC-031 | IPC names and argument keys for add/remove | ui | api.test.js |
 | EXC-040 | End to end with a real Drive folder, see the checklist | manual | checklist |
+| EXC-041 | An exception added while a sync is running applies at once: folders not yet created on Drive, files not yet compared, and queued uploads and downloads inside it are dropped (a transfer already running finishes); nothing is deleted on either side, and the next run leaves the item alone. Without a live source the run keeps the rules it started with | integration | `gds-core` exclude tests |
 
 ### Deletions and restores (0.4.1)
 
