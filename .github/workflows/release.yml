@@ -15,7 +15,106 @@ permissions:
   contents: write
 
 jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve release tag and version
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ -n "${{ inputs.tag }}" ]; then
+              TAG="${{ inputs.tag }}"
+            else
+              VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version)")
+              TAG="v${VERSION}"
+            fi
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) TAG="v${TAG}" ;;
+          esac
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Update manifest versions
+        shell: bash
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          node -e '
+            const fs = require("fs");
+            const version = process.env.VERSION;
+
+            // Update src-tauri/tauri.conf.json
+            const tauriPath = "src-tauri/tauri.conf.json";
+            const tauri = JSON.parse(fs.readFileSync(tauriPath, "utf8"));
+            if (tauri.version !== version) {
+              tauri.version = version;
+              fs.writeFileSync(tauriPath, JSON.stringify(tauri, null, 2) + "\n");
+            }
+
+            // Update [workspace.package] version in Cargo.toml
+            const cargoPath = "Cargo.toml";
+            const cargo = fs.readFileSync(cargoPath, "utf8");
+            const updatedCargo = cargo.replace(
+              /(\[workspace\.package\][\s\S]*?^version\s*=\s*")[^"]+(")/m,
+              `$1${version}$2`
+            );
+            if (updatedCargo !== cargo) {
+              fs.writeFileSync(cargoPath, updatedCargo);
+            }
+          '
+          if command -v cargo >/dev/null 2>&1; then
+            cargo update --workspace --offline || true
+          fi
+
+      - name: Commit manifest updates and sync tag
+        id: commit
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package.json package-lock.json Cargo.toml src-tauri/tauri.conf.json
+            [ -f Cargo.lock ] && git add Cargo.lock
+            git commit -m "chore(release): bump version to ${TAG}"
+
+            # Push commit to the default branch if the tagged commit is on it
+            git fetch origin "${DEFAULT_BRANCH}"
+            if git merge-base --is-ancestor HEAD~1 "origin/${DEFAULT_BRANCH}"; then
+              git push origin "HEAD:refs/heads/${DEFAULT_BRANCH}"
+            fi
+
+            # Move the release tag onto the bumped commit (GITHUB_TOKEN pushes do not re-trigger workflows)
+            git tag -f "$TAG" HEAD
+            git push -f origin "refs/tags/${TAG}"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -36,6 +135,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -78,26 +179,6 @@ jobs:
             exit 1
           fi
 
-      - name: Resolve release tag
-        id: tag
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            if [ -n "${{ inputs.tag }}" ]; then
-              TAG="${{ inputs.tag }}"
-            else
-              VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version)")
-              TAG="v${VERSION}"
-            fi
-          else
-            TAG="${{ github.ref_name }}"
-          fi
-          case "$TAG" in
-            v*) ;;
-            *) TAG="v${TAG}" ;;
-          esac
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
       # Without Apple secrets the app is signed ad-hoc ("-"): it runs on any Mac,
       # but a downloaded copy has to be allowed once in System Settings. With a paid
       # Apple Developer account, add the APPLE_SIGNING_IDENTITY, APPLE_CERTIFICATE
@@ -126,7 +207,7 @@ jobs:
 
       - name: Build Tauri app (${{ matrix.bundles }})
         env:
-          GDS_RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          GDS_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           GOOGLE_CLIENT_ID: ${{ secrets.GDS_EMBEDDED_CLIENT_ID || secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GDS_EMBEDDED_CLIENT_SECRET || secrets.GOOGLE_CLIENT_SECRET }}
           GDS_EMBEDDED_CLIENT_ID: ${{ secrets.GDS_EMBEDDED_CLIENT_ID || secrets.GOOGLE_CLIENT_ID }}
@@ -143,7 +224,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-assets
-          TAG="${{ steps.tag.outputs.tag }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
           if [ "${{ runner.os }}" = "macOS" ]; then
             BUNDLE="target/${{ matrix.target }}/release/bundle"
             dmg=$(find "$BUNDLE/dmg" -type f -name "*.dmg" | head -n 1)
@@ -178,38 +259,20 @@ jobs:
           path: release-assets/*
 
   release:
-    needs: build
+    needs: [prepare, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-        if: github.event_name == 'workflow_dispatch'
-
-      - name: Resolve release tag
-        id: tag
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            if [ -n "${{ inputs.tag }}" ]; then
-              TAG="${{ inputs.tag }}"
-            else
-              VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version)")
-              TAG="v${VERSION}"
-            fi
-          else
-            TAG="${{ github.ref_name }}"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
 
-      - name: Publish GitHub Release (${{ steps.tag.outputs.tag }})
+      - name: Publish GitHub Release (${{ needs.prepare.outputs.tag }})
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.tag.outputs.tag }}
-          name: GD Sync ${{ steps.tag.outputs.tag }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: GD Sync ${{ needs.prepare.outputs.tag }}
           generate_release_notes: true
           files: artifacts/*
