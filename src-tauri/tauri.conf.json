@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "GD Sync",
-  "version": "0.4.9",
+  "version": "0.4.11",
   "identifier": "io.github.gdsync.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -38,17 +38,33 @@
       "freezePrototype": true,
       "pattern": {
         "use": "isolation",
-        "options": { "dir": "../ui-isolation" }
+        "options": {
+          "dir": "../ui-isolation"
+        }
       },
-      "capabilities": ["default"]
+      "capabilities": [
+        "default"
+      ]
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["deb", "rpm", "appimage", "msi", "nsis"],
+    "targets": [
+      "deb",
+      "rpm",
+      "appimage",
+      "msi",
+      "nsis"
+    ],
     "category": "Utility",
     "shortDescription": "Two-way Google Drive folder sync",
     "longDescription": "Mirror Google Drive folders to folders on this computer, both ways, across all your computers. Runs in the system tray.",
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png", "icons/icon.ico"]
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico"
+    ]
   }
 }
