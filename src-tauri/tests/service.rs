@@ -430,3 +430,56 @@ async fn pair_012_change_destinations_of_an_active_pair() {
         "local side unchanged"
     );
 }
+
+#[test]
+fn ign_006_gdsignore_is_read_and_saved_in_the_mirrored_folder() {
+    use gd_sync_lib::service::{read_ignore_file, write_ignore_file};
+    let (dir, mut cfg) = setup();
+    let local = dir.path().join("Work");
+    std::fs::create_dir_all(&local).unwrap();
+    cfg.pairs.push(gds_core::config::PairConfig {
+        id: "p1".into(),
+        account_id: String::new(),
+        remote_id: "r1".into(),
+        remote_name: "Work".into(),
+        remote_owner: None,
+        remote_path: Vec::new(),
+        local_path: local.clone(),
+        enabled: true,
+        missing: None,
+        excludes: Vec::new(),
+    });
+    let os = Os::current();
+
+    let v = read_ignore_file(&cfg, "p1", os).unwrap();
+    assert!(!v.exists && v.text.is_empty() && v.patterns == 0);
+    assert!(v.template.contains(".DS_Store"));
+    assert_eq!(PathBuf::from(&v.path), local.join(".gdsignore"));
+
+    let v = write_ignore_file(&cfg, "p1", "# junk\r\n*.tmp\r\ncache/", os).unwrap();
+    assert!(v.exists);
+    assert_eq!(v.patterns, 2);
+    assert_eq!(
+        std::fs::read_to_string(local.join(".gdsignore")).unwrap(),
+        "# junk\n*.tmp\ncache/\n"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&local)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(leftovers.len(), 1, "no temporary file left behind: {leftovers:?}");
+
+    // Too large, or not plain text: refused, file unchanged.
+    assert!(write_ignore_file(&cfg, "p1", &"x".repeat(70 * 1024), os).is_err());
+    assert!(write_ignore_file(&cfg, "p1", "a\0b", os).is_err());
+    assert_eq!(read_ignore_file(&cfg, "p1", os).unwrap().patterns, 2);
+
+    // Empty text removes the file.
+    let v = write_ignore_file(&cfg, "p1", "  \n", os).unwrap();
+    assert!(!v.exists && !local.join(".gdsignore").exists());
+
+    // Unknown pair, or a mirrored folder that is not on this computer.
+    assert!(read_ignore_file(&cfg, "nope", os).is_err());
+    std::fs::remove_dir_all(&local).unwrap();
+    assert!(write_ignore_file(&cfg, "p1", "*.tmp", os).is_err());
+}

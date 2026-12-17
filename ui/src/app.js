@@ -538,6 +538,34 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
   const exAdd = el("button", { id: "ex-add", class: "btn primary", type: "button" }, "Add");
   const exPick = el("button", { id: "ex-pick", class: "btn primary", type: "button" }, "Choose folder…");
   const exHint = el("p", { id: "ex-hint", class: "hint" });
+  // The folder's .gdsignore, written like a .gitignore (IGN-006).
+  const ignText = el("textarea", {
+    id: "ign-text",
+    rows: "9",
+    spellcheck: "false",
+    autocomplete: "off",
+    "aria-label": "Patterns in .gdsignore",
+    placeholder: "*.tmp\nnode_modules/\n.DS_Store",
+  });
+  const ignStatus = el("p", { id: "ign-status", class: "muted", role: "status" });
+  const ignError = el("p", { id: "ign-error", class: "err", role: "alert" });
+  const ignTemplate = el("button", { id: "ign-template", class: "btn small", type: "button", hidden: true, onclick: () => useIgnoreTemplate() }, "Start with common clutter");
+  const ignSave = el("button", { id: "ign-save", class: "btn small primary", type: "button", onclick: () => saveIgnore() }, "Save patterns");
+  const ignOpen = el("button", { id: "ign-open", class: "btn small", type: "button", onclick: () => openIgnoreInEditor() }, "Open in text editor");
+  const ignBox = el(
+    "div",
+    { id: "ign-box", class: "ign-box" },
+    el("h3", { text: "Patterns file (.gdsignore)" }),
+    el("p", {
+      class: "hint",
+      text: "Like a .gitignore file: one pattern per line. *.tmp leaves out every .tmp file, cache/ every folder named cache, /build only the build folder at the top, ! brings something back, # starts a comment. The file syncs with the folder, so your other computers use the same patterns.",
+    }),
+    ignText,
+    el("div", { class: "inline" }, ignSave, ignTemplate, ignOpen),
+    ignStatus,
+    ignError,
+  );
+  let ignLoaded = { text: "", exists: false, path: "", template: "" };
   const exDialog = el(
     "div",
     { id: "ex-dialog", class: "modal", role: "dialog", "aria-modal": "true", "aria-labelledby": "ex-title", hidden: true },
@@ -550,6 +578,7 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
       el("div", { class: "ex-form" }, exKind, exValue, exAdd, exPick),
       exHint,
       exError,
+      ignBox,
       el("div", { class: "choice-buttons" }, el("button", { id: "ex-close", class: "btn pill", type: "button", onclick: () => closeExclusions() }, "Done")),
     ),
   );
@@ -567,11 +596,66 @@ export function createApp(root, api, { pollMs = 5000 } = {}) {
     renderExclusions();
     exDialog.hidden = false;
     exValue.focus();
+    void loadIgnore(p.id);
   }
 
-  function closeExclusions() {
+  async function closeExclusions() {
+    if (exPair && ignText.value !== ignLoaded.text && api.confirm("Save your changes to .gdsignore before closing?")) {
+      if (!(await saveIgnore())) return;
+    }
     exDialog.hidden = true;
     exPair = null;
+  }
+
+  function showIgnore(view, note = "") {
+    ignLoaded = view;
+    ignText.value = view.text;
+    ignTemplate.hidden = view.exists;
+    const n = view.patterns;
+    const count = view.exists ? `${n} pattern${n === 1 ? "" : "s"} in use.` : "This folder has no .gdsignore yet.";
+    ignStatus.textContent = note ? `${note} ${count}` : count;
+  }
+
+  async function loadIgnore(id) {
+    ignError.textContent = "";
+    ignStatus.textContent = "Loading…";
+    try {
+      const view = await api.getIgnoreFile(id);
+      if (exPair === id) showIgnore(view);
+    } catch (e) {
+      ignStatus.textContent = "";
+      ignError.textContent = message(e);
+    }
+  }
+
+  /** Saves the patterns; returns whether it worked. */
+  async function saveIgnore() {
+    if (!exPair) return false;
+    ignError.textContent = "";
+    try {
+      const view = await api.saveIgnoreFile(exPair, ignText.value);
+      showIgnore(view, view.exists ? "Saved." : "Removed.");
+      return true;
+    } catch (e) {
+      ignError.textContent = message(e);
+      return false;
+    }
+  }
+
+  function useIgnoreTemplate() {
+    ignText.value = ignText.value.trim() ? `${ignLoaded.template}\n${ignText.value}` : ignLoaded.template;
+    ignText.focus();
+    ignStatus.textContent = "Not saved yet: check the lines, then Save patterns.";
+  }
+
+  /** Opens the file in the system's text editor (unsaved edits are saved first;
+   * a folder without one gets the common-clutter starting file). */
+  async function openIgnoreInEditor() {
+    if (!exPair) return;
+    if (ignText.value.trim() && ignText.value !== ignLoaded.text && !(await saveIgnore())) return;
+    const id = exPair;
+    await run(() => api.openIgnoreFile(id));
+    await loadIgnore(id);
   }
 
   function updateExHint(clearError = true) {

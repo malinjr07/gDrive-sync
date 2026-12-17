@@ -135,6 +135,19 @@ Legend for **Type**: `unit` · `integration` (several modules, fake Drive) · `h
 | SET-003 | Defaults on first run: device name = host name, recovery inside the data folder, 30 days, 30 seconds | unit | config.rs |
 | SET-004 | Config saves atomically and a corrupted config returns an error, not a panic | unit | config.rs |
 
+## 4c. `.gdsignore` patterns file (like `.gitignore`)
+
+| ID | Test | Type | Where |
+|---|---|---|---|
+| IGN-001 | Patterns in the mirrored folder's `.gdsignore` leave matching items alone on both sides (not uploaded, not downloaded, never deleted), together with the exceptions; the file itself syncs like any other file | integration | `gds-core` ignore_file tests |
+| IGN-002 | Editing `.gdsignore` applies at the next sync; newly matching items already on both sides are forgotten, never deleted; removing a line brings items back into syncing | integration | `gds-core` ignore_file tests |
+| IGN-003 | A computer syncing a folder for the first time reads `.gdsignore` from Drive before downloading, so left-out items never arrive | integration | `gds-core` ignore_file tests |
+| IGN-004 | Git rules: names at any depth take their contents, `*` `?` `[a-z]` `[!a]`, `\` escapes, leading/inner `/` ties to the top, trailing `/` folders only, `**` (leading, inner, trailing = contents only), `!` brings back, last match wins, nothing comes back from inside a left-out folder, comments, blank lines, CRLF, BOM, escaped trailing spaces | unit | `gds-core` ignore_file tests |
+| IGN-005 | Letter case is ignored on Windows and macOS, matched exactly on Linux | unit | `gds-core` ignore_file tests |
+| IGN-006 | The exceptions dialog shows the folder's `.gdsignore` with the number of patterns in use, saves it (empty removes it; at most 64 KB; no NUL; CRLF stored as LF; written beside and moved into place), offers a common-clutter template, asks before closing with unsaved changes, and opens the file in the system's text editor (created from the template when missing) | ui + unit | ui.test.js, `src-tauri` service tests |
+| IGN-007 | Bounded: at most 1000 patterns and 64 KB are read; pathological patterns finish quickly | unit | `gds-core` ignore_file tests |
+| IGN-008 | The 3-second local check applies the patterns, so a left-out file appearing is no change | integration | `gds-core` ignore_file tests |
+
 ## 5. File names and paths across platforms (ISO 25010: compatibility; CWE-22)
 
 | ID | Test | Type | Where |

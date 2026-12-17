@@ -11,6 +11,16 @@
   own that aren't offered to the recipient yet, so nobody gets a second request for the same item;
   the card shows how many were already offered. An accept takes whatever is still offered to you.
 
+### `.gdsignore`: leave things out like `.gitignore`
+
+- Put a **`.gdsignore`** file at the top of a mirrored folder, written exactly like a `.gitignore`
+  (`*.tmp`, `node_modules/`, `/build`, `**/cache`, `!keep.log`, `# comments`). Matching items are left
+  alone on this computer and on Google Drive, the same way as exceptions.
+- The file syncs with the folder, so every computer mirroring it uses the same patterns; a computer
+  syncing the folder for the first time reads it from Drive before downloading anything.
+- Edit it in the folder's **Exceptions** dialog (with a count of the patterns in use, and a starting
+  file covering macOS, Windows and Linux clutter), or open it in your own text editor from there.
+
 ### Fewer calls to Google Drive
 
 - **Drive folders are listed once, then kept current from Drive's change log.** Before, any change

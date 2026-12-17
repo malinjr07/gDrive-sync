@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ignore_file::IgnorePatterns;
 use crate::names::{base_name, key_of, Os};
 
 /// Most rules one folder pair may have.
@@ -133,6 +134,8 @@ pub struct Excludes {
     files: BTreeSet<String>,
     exts: BTreeSet<String>,
     names: BTreeSet<String>,
+    /// Patterns from the folder's `.gdsignore` (IGN-001).
+    patterns: IgnorePatterns,
 }
 
 impl Excludes {
@@ -152,10 +155,29 @@ impl Excludes {
         e
     }
 
+    /// Like [`Self::new`], plus the patterns of the folder's `.gdsignore` (IGN-001).
+    #[must_use]
+    pub fn with_patterns(rules: &[ExcludeRule], patterns: IgnorePatterns, os: Os) -> Self {
+        Self {
+            patterns,
+            ..Self::new(rules, os)
+        }
+    }
+
+    /// The `.gdsignore` patterns in use.
+    #[must_use]
+    pub fn patterns(&self) -> &IgnorePatterns {
+        &self.patterns
+    }
+
     /// Whether there are no rules.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.folders.is_empty() && self.files.is_empty() && self.exts.is_empty() && self.names.is_empty()
+        self.folders.is_empty()
+            && self.files.is_empty()
+            && self.exts.is_empty()
+            && self.names.is_empty()
+            && self.patterns.is_empty()
     }
 
     /// Whether the item at `rel` (relative path with `/`) is left out: it matches a rule
@@ -178,6 +200,9 @@ impl Excludes {
         if is_dir {
             return self.dir_hit(rel, os);
         }
+        if self.patterns.decide(rel, false) == Some(true) {
+            return true;
+        }
         let name = base_name(rel);
         if self.names.contains(&name.to_lowercase()) {
             return true;
@@ -193,6 +218,8 @@ impl Excludes {
     }
 
     fn dir_hit(&self, dir: &str, os: Os) -> bool {
-        self.names.contains(&base_name(dir).to_lowercase()) || self.folders.contains(&key_of(dir, os))
+        self.names.contains(&base_name(dir).to_lowercase())
+            || self.folders.contains(&key_of(dir, os))
+            || self.patterns.decide(dir, true) == Some(true)
     }
 }

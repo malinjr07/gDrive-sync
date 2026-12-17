@@ -245,6 +245,104 @@ pub fn add_exclude(cfg: &mut Config, id: &str, kind: ExcludeKind, value: &str, o
     add_rule(&mut p.excludes, rule, os)
 }
 
+/// A folder's `.gdsignore`, for the exceptions dialog (IGN-006).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct IgnoreFileView {
+    /// Where the file is (or would be) on this computer.
+    pub path: String,
+    /// Whether the folder has one.
+    pub exists: bool,
+    /// Its text (empty when there is none).
+    pub text: String,
+    /// How many patterns are in use.
+    pub patterns: usize,
+    /// A starting point offered when there is none.
+    pub template: String,
+}
+
+fn pair_root(cfg: &Config, id: &str) -> Result<PathBuf, String> {
+    cfg.pairs
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.local_path.clone())
+        .ok_or_else(|| "No such folder pair.".to_string())
+}
+
+/// Reads a folder pair's `.gdsignore` (IGN-006).
+///
+/// # Errors
+/// When there is no such pair, or the file exists but cannot be read as text.
+pub fn read_ignore_file(cfg: &Config, id: &str, os: Os) -> Result<IgnoreFileView, String> {
+    use gds_core::ignore_file::{IgnorePatterns, IGNORE_FILE, MAX_IGNORE_BYTES, TEMPLATE};
+    let path = pair_root(cfg, id)?.join(IGNORE_FILE);
+    let (exists, text) = match fs::read(&path) {
+        Ok(b) if b.len() > MAX_IGNORE_BYTES => {
+            return Err(format!(
+                "{IGNORE_FILE} is larger than {} KB.",
+                MAX_IGNORE_BYTES / 1024
+            ))
+        }
+        Ok(b) => (
+            true,
+            String::from_utf8(b).map_err(|_| format!("{IGNORE_FILE} is not a text file."))?,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, String::new()),
+        Err(e) => return Err(format!("Could not read {IGNORE_FILE}: {e}")),
+    };
+    Ok(IgnoreFileView {
+        path: path.to_string_lossy().into_owned(),
+        exists,
+        patterns: IgnorePatterns::parse(&text, os).len(),
+        text,
+        template: TEMPLATE.to_string(),
+    })
+}
+
+/// Saves a folder pair's `.gdsignore`; empty text removes the file (IGN-006).
+/// Returns the file as it is now.
+///
+/// # Errors
+/// When there is no such pair, the mirrored folder is missing, or the text is too
+/// large or not plain text.
+pub fn write_ignore_file(cfg: &Config, id: &str, text: &str, os: Os) -> Result<IgnoreFileView, String> {
+    use gds_core::ignore_file::{IGNORE_FILE, MAX_IGNORE_BYTES};
+    let root = pair_root(cfg, id)?;
+    if !root.is_dir() {
+        return Err("The mirrored folder is not on this computer. Locate it first.".into());
+    }
+    if text.len() > MAX_IGNORE_BYTES {
+        return Err(format!(
+            "Keep {IGNORE_FILE} under {} KB.",
+            MAX_IGNORE_BYTES / 1024
+        ));
+    }
+    if text.contains('\0') {
+        return Err("That text contains characters that cannot be saved.".into());
+    }
+    let path = root.join(IGNORE_FILE);
+    if text.trim().is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Could not remove {IGNORE_FILE}: {e}")),
+        }
+    } else {
+        let mut body = text.replace("\r\n", "\n");
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        // Written beside it under a name syncing always skips, then moved into
+        // place, so a sync never reads half a file.
+        let tmp = root.join(format!("{IGNORE_FILE}{}", gds_core::names::PART_SUFFIX));
+        fs::write(&tmp, body).map_err(|e| format!("Could not save {IGNORE_FILE}: {e}"))?;
+        fs::rename(&tmp, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Could not save {IGNORE_FILE}: {e}")
+        })?;
+    }
+    read_ignore_file(cfg, id, os)
+}
+
 /// Removes a sync exception from a pair. Returns whether it was there.
 pub fn remove_exclude(cfg: &mut Config, id: &str, kind: ExcludeKind, value: &str, os: Os) -> Result<bool, String> {
     let p = cfg
