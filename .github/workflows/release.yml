@@ -129,16 +129,16 @@ jobs:
           # signed: no Apple Developer Program needed (see "Set up macOS signing").
           - os: macos-latest
             bundles: app,dmg
-            artifact_name: macos-universal-bundles
-            asset_suffix: macos-universal
-            target: universal-apple-darwin
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
-          - os: macos-latest
-            bundles: app,dmg
             artifact_name: macos-aarch64-bundles
             asset_suffix: macos-aarch64
             target: aarch64-apple-darwin
             rust_targets: aarch64-apple-darwin
+          - os: macos-latest
+            bundles: app,dmg
+            artifact_name: macos-universal-bundles
+            asset_suffix: macos-universal
+            target: universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
