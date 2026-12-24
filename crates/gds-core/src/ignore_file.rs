@@ -10,7 +10,9 @@
 //!
 //! As in Git, nothing inside a left-out folder can be brought back with `!`.
 
-use crate::names::Os;
+use std::collections::BTreeMap;
+
+use crate::names::{key_of, Os};
 
 /// Name of the patterns file, at the top of a mirrored folder.
 pub const IGNORE_FILE: &str = ".gdsignore";
@@ -116,6 +118,88 @@ impl IgnorePatterns {
 
     /// Whether the item at `rel` is left out: a folder above it is, or the
     /// patterns say so for the item itself.
+    #[must_use]
+    pub fn is_ignored(&self, rel: &str, is_dir: bool) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let mut end = 0;
+        while let Some(i) = rel[end..].find('/') {
+            end += i;
+            if self.decide(&rel[..end], true) == Some(true) {
+                return true;
+            }
+            end += 1;
+        }
+        self.decide(rel, is_dir) == Some(true)
+    }
+}
+
+/// `.gdsignore` patterns keyed by the folder they live in (`""` for the
+/// mirrored folder's top, `"sub"` or `"a/b"` for subfolders).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IgnoreSet {
+    os: Option<Os>,
+    by_dir: BTreeMap<String, IgnorePatterns>,
+}
+
+impl IgnoreSet {
+    /// Creates an empty set of `.gdsignore` files for `os`.
+    #[must_use]
+    pub fn new(os: Os) -> Self {
+        Self {
+            os: Some(os),
+            by_dir: BTreeMap::new(),
+        }
+    }
+
+    /// Registers `patterns` for the `.gdsignore` inside `dir_rel` (`""` for the
+    /// mirrored folder's top).
+    pub fn insert(&mut self, dir_rel: &str, patterns: IgnorePatterns) {
+        let os = self.os.unwrap_or(Os::Linux);
+        self.by_dir.insert(key_of(dir_rel, os), patterns);
+    }
+
+    /// Whether a `.gdsignore` has already been registered for `dir_rel`.
+    #[must_use]
+    pub fn contains_dir(&self, dir_rel: &str) -> bool {
+        let os = self.os.unwrap_or(Os::Linux);
+        self.by_dir.contains_key(&key_of(dir_rel, os))
+    }
+
+    /// Whether no active patterns exist in any `.gdsignore` file.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_dir.values().all(IgnorePatterns::is_empty)
+    }
+
+    /// Evaluates applicable `.gdsignore` files from top (`""`) down to the item's
+    /// immediate parent folder. Deeper `.gdsignore` files override shallower ones
+    /// when they match; non-matching files leave the shallower decision intact.
+    #[must_use]
+    pub fn decide(&self, rel: &str, is_dir: bool) -> Option<bool> {
+        if rel.is_empty() || self.by_dir.is_empty() {
+            return None;
+        }
+        let os = self.os.unwrap_or(Os::Linux);
+        let mut decision = self.by_dir.get("").and_then(|p| p.decide(rel, is_dir));
+        let mut start = 0;
+        while let Some(i) = rel[start..].find('/') {
+            let end = start + i;
+            let dir = &rel[..end];
+            let sub = &rel[end + 1..];
+            if let Some(p) = self.by_dir.get(&key_of(dir, os)) {
+                if let Some(d) = p.decide(sub, is_dir) {
+                    decision = Some(d);
+                }
+            }
+            start = end + 1;
+        }
+        decision
+    }
+
+    /// Whether the item at `rel` is left out: a folder above it is, or the
+    /// applicable `.gdsignore` files say so for the item itself.
     #[must_use]
     pub fn is_ignored(&self, rel: &str, is_dir: bool) -> bool {
         if self.is_empty() {

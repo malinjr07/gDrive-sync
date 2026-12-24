@@ -5,7 +5,7 @@
 mod common;
 
 use common::Env;
-use gds_core::ignore_file::{IgnorePatterns, IGNORE_FILE, TEMPLATE};
+use gds_core::ignore_file::{IgnorePatterns, IgnoreSet, IGNORE_FILE, TEMPLATE};
 use gds_core::names::Os;
 use gds_core::testing::{FakeRemote, ROOT};
 
@@ -218,4 +218,86 @@ async fn ign_008_local_checks_see_the_patterns() {
     assert!(!a.syncer.local_changed(&a.pair), "a left-out file is no change");
     a.write("y.txt", "y", 6);
     assert!(a.syncer.local_changed(&a.pair));
+}
+
+#[test]
+fn ign_009_ignore_set_scopes_subfolder_patterns_and_precedence() {
+    let mut set = IgnoreSet::new(Os::Linux);
+    set.insert("sub", pats("*.tmp\n/build/\n"));
+    set.insert("sub/nested", pats("!keep.tmp\n"));
+
+    // Only inside `sub`
+    assert!(!set.is_ignored("root.tmp", false));
+    assert!(!set.is_ignored("other/x.tmp", false));
+    assert!(!set.is_ignored("sub", true));
+    assert!(set.is_ignored("sub/a.tmp", false));
+    assert!(set.is_ignored("sub/deep/b.tmp", false));
+
+    // Anchored `/build/` inside `sub` matches `sub/build`, not `sub/src/build` or `build`
+    assert!(!set.is_ignored("build", true));
+    assert!(set.is_ignored("sub/build", true));
+    assert!(set.is_ignored("sub/build/out.bin", false));
+    assert!(!set.is_ignored("sub/src/build", true));
+
+    // Deeper negation overrides shallower rule
+    assert!(!set.is_ignored("sub/nested/keep.tmp", false));
+    assert!(set.is_ignored("sub/nested/other.tmp", false));
+}
+
+#[tokio::test]
+async fn ign_009_subfolder_gdsignore_works_without_root_gdsignore() {
+    let drive = FakeRemote::new();
+    let a = Env::new(&drive, "pc-a");
+    a.write(&format!("sub/{IGNORE_FILE}"), "*.tmp\n/build/\n", 0);
+    a.write("sub/keep.txt", "k", 0);
+    a.write("sub/scratch.tmp", "s", 0);
+    a.write("sub/deep/nested.tmp", "n", 0);
+    a.write("sub/build/out.bin", "o", 0);
+    a.write("root.tmp", "r", 0);
+    a.write("other/other.tmp", "t", 0);
+    a.write("other/build/ok.bin", "b", 0);
+    a.sync().await;
+
+    // Ignored items inside `sub` are not uploaded.
+    for p in [
+        "sub/scratch.tmp",
+        "sub/deep/nested.tmp",
+        "sub/build",
+        "sub/build/out.bin",
+    ] {
+        assert!(drive.find(p).is_none(), "{p} must not be uploaded");
+    }
+    // Same-named items outside `sub`, non-ignored items inside `sub`, and `sub/.gdsignore` itself sync.
+    for p in [
+        "root.tmp",
+        "other/other.tmp",
+        "other/build/ok.bin",
+        "sub/keep.txt",
+        "sub/.gdsignore",
+    ] {
+        assert!(drive.find(p).is_some(), "{p} must be uploaded");
+    }
+
+    // `local_changed` respects subfolder `.gdsignore`.
+    assert!(!a.syncer.local_changed(&a.pair));
+    a.write("sub/later.tmp", "l", 5);
+    assert!(
+        !a.syncer.local_changed(&a.pair),
+        "ignored file in subfolder must not count as local change"
+    );
+    a.write("other/later.tmp", "l", 6);
+    assert!(
+        a.syncer.local_changed(&a.pair),
+        "same extension outside subfolder must count as local change"
+    );
+
+    // A second computer reads `sub/.gdsignore` from Drive before downloading `sub/web.tmp`.
+    let sub_id = drive.find("sub").unwrap().id;
+    drive.web_put(&sub_id, "web.tmp", b"w", "Bob");
+    let b = Env::new(&drive, "pc-b");
+    b.sync().await;
+    assert!(b.exists("sub/keep.txt"));
+    assert!(b.exists(&format!("sub/{IGNORE_FILE}")));
+    assert!(!b.exists("sub/web.tmp"), "must not be downloaded");
+    assert!(drive.find("sub/web.tmp").is_some(), "must not be deleted on Drive");
 }

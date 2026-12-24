@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ignore_file::IgnorePatterns;
+use crate::ignore_file::{IgnorePatterns, IgnoreSet};
 use crate::names::{base_name, key_of, Os};
 
 /// Most rules one folder pair may have.
@@ -134,15 +134,19 @@ pub struct Excludes {
     files: BTreeSet<String>,
     exts: BTreeSet<String>,
     names: BTreeSet<String>,
-    /// Patterns from the folder's `.gdsignore` (IGN-001).
-    patterns: IgnorePatterns,
+    /// Patterns from the folder's `.gdsignore` files (IGN-001).
+    patterns: IgnoreSet,
 }
 
 impl Excludes {
     /// Prepares `rules` for matching on `os`.
     #[must_use]
     pub fn new(rules: &[ExcludeRule], os: Os) -> Self {
-        let mut e = Self { os: Some(os), ..Self::default() };
+        let mut e = Self {
+            os: Some(os),
+            patterns: IgnoreSet::new(os),
+            ..Self::default()
+        };
         for r in rules {
             let set = match r.kind {
                 ExcludeKind::Folder => &mut e.folders,
@@ -155,18 +159,37 @@ impl Excludes {
         e
     }
 
-    /// Like [`Self::new`], plus the patterns of the folder's `.gdsignore` (IGN-001).
+    /// Like [`Self::new`], plus the patterns of a root `.gdsignore` (IGN-001).
     #[must_use]
     pub fn with_patterns(rules: &[ExcludeRule], patterns: IgnorePatterns, os: Os) -> Self {
+        let mut e = Self::new(rules, os);
+        e.patterns.insert("", patterns);
+        e
+    }
+
+    /// Like [`Self::new`], plus a full [`IgnoreSet`] of root and subfolder `.gdsignore` files.
+    #[must_use]
+    pub fn with_ignore_set(rules: &[ExcludeRule], patterns: IgnoreSet, os: Os) -> Self {
         Self {
             patterns,
             ..Self::new(rules, os)
         }
     }
 
-    /// The `.gdsignore` patterns in use.
+    /// Registers a `.gdsignore` file found inside `dir_rel` (`""` for the root).
+    pub fn add_ignore(&mut self, dir_rel: &str, patterns: IgnorePatterns) {
+        self.patterns.insert(dir_rel, patterns);
+    }
+
+    /// Whether a `.gdsignore` file has already been loaded for `dir_rel`.
     #[must_use]
-    pub fn patterns(&self) -> &IgnorePatterns {
+    pub fn has_ignore_for(&self, dir_rel: &str) -> bool {
+        self.patterns.contains_dir(dir_rel)
+    }
+
+    /// The `.gdsignore` pattern set in use.
+    #[must_use]
+    pub fn ignores(&self) -> &IgnoreSet {
         &self.patterns
     }
 
