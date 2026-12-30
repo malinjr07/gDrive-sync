@@ -28,8 +28,15 @@ pub struct RemoteIndex {
     kids: HashMap<String, BTreeSet<String>>,
     /// Folders whose contents are all known, so listing them needs no Drive call.
     complete: HashSet<String>,
+    /// Mirrored folder IDs this copy is actively tracking via the change log.
+    tracked_roots: HashSet<String>,
+    /// When the last full Drive listing started (Unix ms), persisted across restarts.
+    pub last_full_list_ms: Option<i64>,
     /// Drive change-log position this copy is current to.
     pub token: Option<String>,
+    /// Set when a live Drive read disagrees with a cached entry, signalling that the
+    /// index may have missed changes and should be listed again.
+    pub drift: bool,
     /// Whether something changed since the copy was last saved to disk.
     dirty: bool,
 }
@@ -51,6 +58,10 @@ pub struct Applied {
 struct Saved {
     version: u32,
     token: Option<String>,
+    #[serde(default)]
+    last_full_list_ms: Option<i64>,
+    #[serde(default)]
+    tracked_roots: Vec<String>,
     complete: Vec<String>,
     items: Vec<RemoteFile>,
 }
@@ -116,6 +127,57 @@ impl RemoteIndex {
         self.items.clear();
         self.kids.clear();
         self.complete.clear();
+        self.tracked_roots.clear();
+        self.drift = false;
+        self.dirty = true;
+    }
+
+    /// Marks that a full listing is starting now for `roots`.
+    pub fn mark_full_list(&mut self, roots: &HashSet<&str>, now_ms: i64) {
+        self.tracked_roots = roots.iter().map(|r| (*r).to_string()).collect();
+        self.last_full_list_ms = Some(now_ms);
+        self.drift = false;
+        self.dirty = true;
+    }
+
+    /// Whether a full Drive listing is due: no token, never full-listed, drift was
+    /// detected, or the last full listing is older than `max_age_ms`.
+    #[must_use]
+    pub fn needs_full_list(&self, now_ms: i64, max_age_ms: i64) -> bool {
+        if self.drift || self.token.is_none() || self.is_empty() {
+            return true;
+        }
+        let Some(last) = self.last_full_list_ms else {
+            return true;
+        };
+        now_ms.saturating_sub(last) >= max_age_ms
+    }
+
+    /// Keeps `tracked_roots` aligned with the active `roots`. Any root added since
+    /// the last poll has its cached subtree cleared so it is listed fresh from Drive,
+    /// and its ID is returned so the caller wakes that pair.
+    pub fn ensure_roots(&mut self, roots: &HashSet<&str>) -> BTreeSet<String> {
+        let before = self.tracked_roots.len();
+        self.tracked_roots.retain(|r| roots.contains(r.as_str()));
+        if self.tracked_roots.len() != before {
+            self.dirty = true;
+        }
+        let mut added = BTreeSet::new();
+        for &r in roots {
+            if !self.tracked_roots.contains(r) {
+                self.remove(r);
+                self.tracked_roots.insert(r.to_string());
+                added.insert(r.to_string());
+                self.dirty = true;
+            }
+        }
+        added
+    }
+
+    /// Schedules a full listing on the next Drive poll (e.g. after drift).
+    pub fn schedule_full_list(&mut self) {
+        self.last_full_list_ms = None;
+        self.drift = false;
         self.dirty = true;
     }
 
@@ -250,12 +312,19 @@ impl RemoteIndex {
             let before = self.root_of(&c.file_id, roots);
             match c.file.as_ref().filter(|f| !c.removed && !f.trashed) {
                 None => {
-                    // Deleted, trashed or no longer shared.
-                    if self.items.contains_key(&c.file_id) || roots.contains(c.file_id.as_str()) {
+                    // Drive sent no metadata and did not mark the item removed: do not
+                    // treat that as a deletion.
+                    if !c.removed && c.file.is_none() {
+                        out.elsewhere += 1;
+                        continue;
+                    }
+                    // Deleted, trashed or no longer shared. Ignore items outside active
+                    // mirrored roots so an empty/partial root set never strips cached items
+                    // while skipping additions and updates.
+                    let after = c.file.as_ref().and_then(|f| self.root_of_file(f, roots));
+                    if before.is_some() || after.is_some() || roots.contains(c.file_id.as_str()) {
                         out.roots.extend(before);
-                        if let Some(f) = &c.file {
-                            out.roots.extend(self.root_of_file(f, roots));
-                        }
+                        out.roots.extend(after);
                         self.remove(&c.file_id);
                     } else {
                         out.elsewhere += 1;
@@ -295,6 +364,8 @@ impl RemoteIndex {
         let saved = Saved {
             version: 1,
             token: self.token.clone(),
+            last_full_list_ms: self.last_full_list_ms,
+            tracked_roots: self.tracked_roots.iter().cloned().collect(),
             complete: self.complete.iter().cloned().collect(),
             items: self.items.values().cloned().collect(),
         };
@@ -322,7 +393,10 @@ impl RemoteIndex {
             me.upsert(f);
         }
         me.complete = saved.complete.into_iter().collect();
+        me.tracked_roots = saved.tracked_roots.into_iter().collect();
+        me.last_full_list_ms = saved.last_full_list_ms;
         me.token = saved.token;
+        me.drift = false;
         me.dirty = false;
         me
     }
@@ -357,7 +431,16 @@ impl<R> Indexed<R> {
 
 impl<R: Remote> Remote for Indexed<R> {
     async fn get_file(&self, id: &str) -> Result<RemoteFile, RemoteError> {
-        self.inner.get_file(id).await
+        let f = self.inner.get_file(id).await?;
+        if let Ok(mut g) = self.index.lock() {
+            if let Some(known) = g.items.get(id) {
+                if !same_for_sync(known, &f) {
+                    g.drift = true;
+                    g.upsert(f.clone());
+                }
+            }
+        }
+        Ok(f)
     }
 
     async fn list_children(&self, folder_id: &str) -> Result<Vec<RemoteFile>, RemoteError> {

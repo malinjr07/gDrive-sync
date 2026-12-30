@@ -270,10 +270,8 @@ pub struct Runner<R> {
     /// The saved Drive tree of the mirrored folders and its change-log position.
     index: Arc<Mutex<RemoteIndex>>,
     index_path: Mutex<PathBuf>,
-    /// When Drive's change log was last read, the tree was last listed in full, and
-    /// last saved.
+    /// When Drive's change log was last read and last saved.
     last_poll: Mutex<Option<Instant>>,
-    last_full_list: Mutex<Option<Instant>>,
     last_index_save: Mutex<Option<Instant>>,
     /// Each pair's sync state as last read, with the file stamp it was read at, so
     /// a local check every few seconds does not re-read it (SCALE-008).
@@ -355,7 +353,6 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             status: shared.status,
             log: shared.log,
             last_poll: Mutex::new(None),
-            last_full_list: Mutex::new(None),
             last_index_save: Mutex::new(None),
             baselines: Mutex::new(HashMap::new()),
             last_clean: Mutex::new(None),
@@ -518,55 +515,74 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
 
     /// Reads Drive's change log into the saved Drive tree. Returns the mirrored
     /// folders with something new on Drive, or `None` when every folder has to be
-    /// looked at (first run, a full listing is due, or the log could not be used).
+    /// looked at (first run, a full listing is due, drift was detected, or the log
+    /// could not be used).
     async fn poll_drive(&self, roots: &HashSet<&str>) -> Option<BTreeSet<String>> {
         if let Ok(mut g) = self.last_poll.lock() {
             *g = Some(Instant::now());
         }
-        let token = self.index.lock().ok().and_then(|g| g.token.clone());
-        let full_due = match self.last_full_list.lock().ok().and_then(|g| *g) {
-            Some(t) => t.elapsed() >= FULL_LIST_EVERY,
-            // A tree saved before a restart counts from now.
-            None => {
-                let saved = token.is_some() && self.index.lock().is_ok_and(|g| !g.is_empty());
-                if saved {
-                    if let Ok(mut g) = self.last_full_list.lock() {
-                        *g = Some(Instant::now());
-                    }
-                }
-                !saved
+        // With no mirrored folders, do not advance the change-log position (doing so
+        // would skip additions/updates for folders added right afterwards).
+        if roots.is_empty() {
+            if let Ok(mut g) = self.index.lock() {
+                let _ = g.ensure_roots(roots);
             }
+            return Some(BTreeSet::new());
+        }
+        let now_ms = clock::to_ms(std::time::SystemTime::now());
+        let max_age_ms = i64::try_from(FULL_LIST_EVERY.as_millis()).unwrap_or(i64::MAX);
+        let (token, full_due) = match self.index.lock() {
+            Ok(g) => (g.token.clone(), g.needs_full_list(now_ms, max_age_ms)),
+            Err(_) => (None, true),
         };
         let Some(token) = token.filter(|_| !full_due) else {
             // Start from the current position *before* listing, so nothing that
             // changes while the folders are listed is missed.
             let t = self.remote.start_token().await.ok();
+            tracing::info!(
+                roots = roots.len(),
+                has_token = t.is_some(),
+                "starting full Drive folder listing"
+            );
             if let Ok(mut g) = self.index.lock() {
                 g.clear();
                 g.token = t;
-            }
-            if let Ok(mut g) = self.last_full_list.lock() {
-                *g = Some(Instant::now());
+                g.mark_full_list(roots, now_ms);
             }
             return None;
         };
         match self.remote.changes_list(&token).await {
             Ok((changes, next)) => {
                 let mut g = self.index.lock().ok()?;
+                let added = g.ensure_roots(roots);
                 let applied = g.apply(&changes, roots);
-                g.token = Some(next);
-                Some(applied.roots)
+                let mut woke = applied.roots;
+                woke.extend(added.clone());
+                g.token = Some(next.clone());
+                tracing::debug!(
+                    changes = changes.len(),
+                    woke = woke.len(),
+                    added_roots = added.len(),
+                    unchanged = applied.unchanged,
+                    elsewhere = applied.elsewhere,
+                    next_token = %next,
+                    "applied Drive change log"
+                );
+                Some(woke)
             }
             // Offline or Drive busy: try again at the next poll.
-            Err(RemoteError::Network(_) | RemoteError::RateLimited(_) | RemoteError::Auth(_)) => {
+            Err(e @ (RemoteError::Network(_) | RemoteError::RateLimited(_) | RemoteError::Auth(_))) => {
+                tracing::warn!("Drive change log check failed (will retry): {e}");
                 Some(BTreeSet::new())
             }
             // The position is no longer usable: start over with a full listing.
-            Err(_) => {
+            Err(e) => {
+                tracing::warn!("Drive change log position reset; starting full listing: {e}");
                 let t = self.remote.start_token().await.ok();
                 if let Ok(mut g) = self.index.lock() {
                     g.clear();
                     g.token = t;
+                    g.mark_full_list(roots, now_ms);
                 }
                 None
             }
@@ -655,9 +671,13 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
 
         // Which pairs have something new on Drive: `None` means all of them.
         let mut woke: Option<BTreeSet<String>> = Some(BTreeSet::new());
+        let mut save_now = force;
         if drive_due {
             let roots: HashSet<&str> = pairs.iter().map(|p| p.remote_id.as_str()).collect();
             woke = self.poll_drive(&roots).await;
+            if woke.is_none() {
+                save_now = true;
+            }
         }
         if force {
             woke = None;
@@ -726,9 +746,12 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             // A folder that ended in an error is retried with the Drive checks, not
             // every few seconds.
             let needed = remote_dirty(p)
-                || (st.state != "idle" && drive_due)
                 || st.last_sync_ms.is_none()
-                || self.local_changed(&syncer, p);
+                || if st.state != "idle" {
+                    drive_due
+                } else {
+                    self.local_changed(&syncer, p)
+                };
             if !needed {
                 continue;
             }
@@ -736,6 +759,16 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             syncer.progress = Some(self.progress_sink(&p.id));
             let result = syncer.sync_pair(p).await;
             self.set_status(&p.id, |s| s.progress = None);
+            if let Ok(mut g) = self.index.lock() {
+                if g.drift {
+                    tracing::warn!(
+                        pair = %p.remote_name,
+                        "cached Drive tree disagreed with live file metadata; scheduling full Drive listing"
+                    );
+                    g.schedule_full_list();
+                    save_now = true;
+                }
+            }
             if result.is_ok() && (remote_dirty(p) || p.remote_path.is_empty()) {
                 self.refresh_path(p).await;
             }
@@ -794,7 +827,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                 }
             }
         }
-        self.save_index(force);
+        self.save_index(save_now);
     }
 
     /// What a waiting folder says while its account is signed out.

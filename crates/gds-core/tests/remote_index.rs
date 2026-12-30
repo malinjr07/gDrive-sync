@@ -299,3 +299,135 @@ fn scale_006_apply_rules() {
     assert!(i.is_empty() && i.children("R").is_none());
     assert_eq!(i.token.as_deref(), Some("7"));
 }
+
+#[test]
+fn apply_with_empty_roots_never_deletes_cached_items_or_ambiguous_changes() {
+    let mut i = RemoteIndex::new();
+    let f = RemoteFile {
+        id: "x".into(),
+        name: "x.txt".into(),
+        parents: vec!["R".into()],
+        md5: Some("1".into()),
+        ..RemoteFile::default()
+    };
+    i.set_children("R", std::slice::from_ref(&f));
+    let empty: HashSet<&str> = HashSet::new();
+    let a = i.apply(
+        &[Change {
+            file_id: "x".into(),
+            removed: true,
+            file: None,
+        }],
+        &empty,
+    );
+    assert_eq!((a.elsewhere, a.roots.len()), (1, 0));
+    assert!(i.get("x").is_some(), "empty roots must not delete cached items");
+
+    let mut trashed = f.clone();
+    trashed.trashed = true;
+    i.apply(
+        &[Change {
+            file_id: "x".into(),
+            removed: false,
+            file: Some(trashed),
+        }],
+        &empty,
+    );
+    assert!(i.get("x").is_some(), "empty roots must not drop trashed items");
+
+    // Non-removed change with no file metadata must not be treated as a deletion.
+    let roots: HashSet<&str> = ["R"].into_iter().collect();
+    let a = i.apply(
+        &[Change {
+            file_id: "x".into(),
+            removed: false,
+            file: None,
+        }],
+        &roots,
+    );
+    assert_eq!((a.elsewhere, a.roots.len()), (1, 0));
+    assert!(i.get("x").is_some());
+}
+
+#[test]
+fn full_list_age_and_tracked_roots_persist_and_invalidate_readded_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drive-tree.json");
+    let mut i = RemoteIndex::new();
+    let roots: HashSet<&str> = ["R"].into_iter().collect();
+    i.token = Some("10".into());
+    i.set_children(
+        "R",
+        &[RemoteFile {
+            id: "x".into(),
+            name: "x.txt".into(),
+            parents: vec!["R".into()],
+            ..RemoteFile::default()
+        }],
+    );
+    assert!(i.needs_full_list(1_000, 86_400_000), "no last_full_list_ms => full list");
+    i.mark_full_list(&roots, 1_000);
+    assert!(!i.needs_full_list(1_000 + 60_000, 86_400_000));
+    assert!(i.needs_full_list(1_000 + 86_400_000, 86_400_000));
+    i.save(&path).unwrap();
+
+    // Reload keeps last_full_list_ms and tracked_roots.
+    let mut back = RemoteIndex::load(&path);
+    assert!(!back.needs_full_list(2_000, 86_400_000));
+    assert!(back.ensure_roots(&roots).is_empty());
+
+    // Removing and re-adding R clears its cached subtree so it is listed fresh.
+    let empty: HashSet<&str> = HashSet::new();
+    assert!(back.ensure_roots(&empty).is_empty());
+    let added = back.ensure_roots(&roots);
+    assert_eq!(added, ["R".to_string()].into_iter().collect());
+    assert!(back.children("R").is_none());
+    assert!(back.get("x").is_none());
+
+    // Old format without last_full_list_ms triggers a full listing on load.
+    let old = serde_json::json!({
+        "version": 1,
+        "token": "5",
+        "complete": ["R"],
+        "items": [{"id": "x", "name": "x.txt", "parents": ["R"]}]
+    });
+    std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+    let loaded = RemoteIndex::load(&path);
+    assert!(loaded.needs_full_list(2_000, 86_400_000));
+}
+
+#[tokio::test]
+async fn stale_cached_checksum_refreshes_from_live_drive_and_marks_drift() {
+    let drive = FakeRemote::new();
+    drive.web_put(ROOT, "doc.txt", b"v1", "Bob");
+    let env = Env::new(&drive, "pc");
+    let idx = start(&drive);
+    let s = indexed(&env, &idx);
+    sync(&s, &env).await;
+    assert_eq!(env.read("doc.txt").as_deref(), Some("v1"));
+
+    // Simulate a missed change: Drive has v2, while the cached tree still holds a stale MD5.
+    drive.web_put(ROOT, "doc.txt", b"version-two", "Bob");
+    let live = drive.find("doc.txt").unwrap();
+    {
+        let mut g = idx.lock().unwrap();
+        let mut stale = live.clone();
+        stale.md5 = Some("00000000000000000000000000000000".into());
+        stale.size = 2;
+        stale.modified_ms = live.modified_ms - 60_000;
+        g.upsert(stale);
+    }
+    std::fs::remove_file(env.pair.local_path.join("doc.txt")).unwrap();
+    {
+        let sp = gds_core::state::PairState::path_for(&env.syncer.state_dir, &env.pair.id);
+        let mut st = gds_core::state::PairState::load(&sp).unwrap();
+        st.entries.remove("doc.txt");
+        st.save(&sp).unwrap();
+    }
+
+    let r = s.sync_pair(&env.pair).await.unwrap();
+    assert_eq!(r.errors, 0, "stale cache MD5 should refresh via get_file: {:#?}", env.events());
+    assert_eq!(env.read("doc.txt").as_deref(), Some("version-two"));
+    assert!(idx.lock().unwrap().drift, "drift flag must be set when cache disagrees with live Drive");
+    assert_eq!(idx.lock().unwrap().get(&live.id).unwrap().md5, live.md5);
+}

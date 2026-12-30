@@ -465,3 +465,166 @@ async fn scale_009_the_drive_tree_is_kept_across_restarts() {
         "no folder listed again after the restart"
     );
 }
+
+#[tokio::test]
+async fn empty_pairs_do_not_advance_token_and_readded_pair_lists_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = one_pair(dir.path());
+    let fake = FakeRemote::new();
+    fake.web_put(ROOT, "a.txt", b"a", "Alice");
+    let remote = WithChanges {
+        inner: fake.clone(),
+        pending: Arc::new(AtomicUsize::new(0)),
+    };
+    let runner = Runner::new(data.clone(), remote.clone());
+    runner.cycle(false).await;
+    assert!(dir.path().join("mirror/a.txt").exists());
+    let lists_after_first = fake.list_calls();
+
+    // Remove the pair while a change happens on Drive.
+    let mut cfg = Config::load_or_init(&data, "pc").unwrap();
+    let removed = cfg.pairs.pop().unwrap();
+    cfg.save(&data).unwrap();
+    let runner_cfg = runner.config();
+    *runner_cfg.lock().await = cfg.clone();
+    fake.web_put(ROOT, "while_removed.txt", b"w", "Alice");
+
+    // Polling with no pairs must not drop the change or skip past it.
+    runner.cycle(false).await;
+
+    // Re-add the pair: it must list fresh and download while_removed.txt.
+    cfg.pairs.push(removed);
+    cfg.save(&data).unwrap();
+    *runner_cfg.lock().await = cfg;
+    runner.cycle(false).await;
+    assert!(
+        fake.list_calls() > lists_after_first,
+        "re-added pair must re-list fresh from Drive"
+    );
+    assert!(dir.path().join("mirror/while_removed.txt").exists());
+}
+
+#[tokio::test]
+async fn legacy_drive_tree_without_full_list_timestamp_triggers_full_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = one_pair(dir.path());
+    let fake = FakeRemote::new();
+    fake.web_put(ROOT, "a.txt", b"a", "Alice");
+    let remote = WithChanges {
+        inner: fake.clone(),
+        pending: Arc::new(AtomicUsize::new(0)),
+    };
+    let runner = Runner::new(data.clone(), remote);
+    runner.cycle(false).await;
+    assert!(dir.path().join("mirror/a.txt").exists());
+
+    let tree_path = data.join("drive-tree.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&tree_path).unwrap()).unwrap();
+    raw.as_object_mut().unwrap().remove("last_full_list_ms");
+    raw.as_object_mut().unwrap().remove("tracked_roots");
+    std::fs::write(&tree_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let lists_before = fake.list_calls();
+    let restarted = Runner::new(
+        data,
+        WithChanges {
+            inner: fake.clone(),
+            pending: Arc::new(AtomicUsize::new(0)),
+        },
+    );
+    restarted.cycle(false).await;
+    assert!(
+        fake.list_calls() > lists_before,
+        "legacy drive-tree without last_full_list_ms must trigger a full listing"
+    );
+}
+
+#[tokio::test]
+async fn error_pair_waits_for_drive_check_instead_of_local_pass() {
+    #[derive(Clone)]
+    struct FlakyDownload {
+        inner: FakeRemote,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+        downloads: Arc<AtomicUsize>,
+    }
+    impl ChangeFeed for FlakyDownload {
+        async fn start_token(&self) -> Result<String, RemoteError> {
+            Ok(self.inner.start_token())
+        }
+        async fn changes_list(&self, t: &str) -> Result<(Vec<Change>, String), RemoteError> {
+            Ok(self.inner.changes_since(t))
+        }
+        async fn folder_path(&self, _id: &str) -> Result<Vec<String>, RemoteError> {
+            Ok(vec!["My Drive".into(), "Shared".into()])
+        }
+    }
+    impl Remote for FlakyDownload {
+        async fn get_file(&self, id: &str) -> Result<RemoteFile, RemoteError> {
+            self.inner.get_file(id).await
+        }
+        async fn list_children(&self, id: &str) -> Result<Vec<RemoteFile>, RemoteError> {
+            self.inner.list_children(id).await
+        }
+        async fn download_to(&self, id: &str, dest: &Path) -> Result<(), RemoteError> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(RemoteError::Network("temporary failure".into()));
+            }
+            self.inner.download_to(id, dest).await
+        }
+        async fn create_folder(&self, p: &str, n: &str, props: &Props) -> Result<RemoteFile, RemoteError> {
+            self.inner.create_folder(p, n, props).await
+        }
+        async fn upload(
+            &self,
+            p: &str,
+            n: &str,
+            l: &Path,
+            m: i64,
+            props: &Props,
+        ) -> Result<RemoteFile, RemoteError> {
+            self.inner.upload(p, n, l, m, props).await
+        }
+        async fn update(
+            &self,
+            id: &str,
+            l: &Path,
+            m: i64,
+            props: &Props,
+        ) -> Result<RemoteFile, RemoteError> {
+            self.inner.update(id, l, m, props).await
+        }
+        async fn trash(&self, id: &str, p: Option<&str>) -> Result<(), RemoteError> {
+            self.inner.trash(id, p).await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = one_pair(dir.path());
+    let fake = FakeRemote::new();
+    fake.web_put(ROOT, "bad.txt", b"hello", "Alice");
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let runner = Runner::new(
+        data,
+        FlakyDownload {
+            inner: fake,
+            fail: Arc::clone(&fail),
+            downloads: Arc::clone(&downloads),
+        },
+    );
+    runner.cycle(false).await;
+    assert_eq!(runner.status()["p1"].state, "error");
+    let after_first = downloads.load(Ordering::SeqCst);
+    assert!(after_first >= 1);
+
+    // Local pass must NOT retry an errored pair every 3 seconds.
+    runner.local_pass().await;
+    assert_eq!(downloads.load(Ordering::SeqCst), after_first);
+
+    // Next Drive check retries and succeeds.
+    fail.store(false, Ordering::SeqCst);
+    runner.cycle(false).await;
+    assert_eq!(runner.status()["p1"].state, "idle");
+    assert!(dir.path().join("mirror/bad.txt").exists());
+}

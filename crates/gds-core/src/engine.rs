@@ -1965,12 +1965,17 @@ fn unchanged(abs: &Path, l: &LocalEntry) -> bool {
 }
 
 /// Downloads to `<dest>.gdsync-part`, checks the MD5, then renames into place.
+/// When a cached checksum disagrees with the downloaded bytes, re-reads Drive's
+/// live metadata before giving up. If `allow_fresh` is `true` and the downloaded
+/// bytes match the live checksum, returns `Ok(Some(fresh))` so the caller saves
+/// the up-to-date metadata without re-downloading.
 async fn fetch<R: Remote>(
     cx: &Ctx<'_, R>,
     re: &RemoteEntry,
     dest: &Path,
     meter: &Meter,
-) -> Result<(), String> {
+    allow_fresh: bool,
+) -> Result<Option<RemoteFile>, String> {
     if let Some(dir) = dest.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -1981,12 +1986,35 @@ async fn fetch<R: Remote>(
         let _ = fs::remove_file(&tmp);
         return Err(e.to_string());
     }
+    let mut fresh_file: Option<RemoteFile> = None;
     if let Some(want) = &re.file.md5 {
         match hash_file(tmp.clone()).await {
             Ok(got) if &got == want => {}
-            Ok(_) => {
-                let _ = fs::remove_file(&tmp);
-                return Err("downloaded file is damaged (checksum mismatch); will retry".into());
+            Ok(got) => {
+                // Our cached metadata may be stale; ask Drive for the live checksum.
+                match cx.s.remote.get_file(&re.file.id).await {
+                    Ok(fresh) if fresh.trashed => {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(
+                            "this file was moved to the trash on Google Drive; will refresh".into(),
+                        );
+                    }
+                    Ok(fresh) if fresh.md5.as_deref() != Some(want.as_str()) => {
+                        if allow_fresh && fresh.md5.as_deref() == Some(got.as_str()) {
+                            fresh_file = Some(fresh);
+                        } else {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(
+                                "this file changed on Google Drive since the last check; will refresh and retry"
+                                    .into(),
+                            );
+                        }
+                    }
+                    _ => {
+                        let _ = fs::remove_file(&tmp);
+                        return Err("downloaded file is damaged (checksum mismatch); will retry".into());
+                    }
+                }
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
@@ -1998,8 +2026,9 @@ async fn fetch<R: Remote>(
         let _ = fs::remove_file(&tmp);
         return Err(e.to_string());
     }
-    set_mtime(dest, re.file.modified_ms);
-    Ok(())
+    let mtime_ms = fresh_file.as_ref().map_or(re.file.modified_ms, |f| f.modified_ms);
+    set_mtime(dest, mtime_ms);
+    Ok(fresh_file)
 }
 
 async fn exec_upload<R: Remote>(
@@ -2064,14 +2093,16 @@ async fn exec_download<R: Remote>(
         None if abs.symlink_metadata().is_ok() => return Outcome::Skipped,
         _ => {}
     }
-    if let Err(msg) = fetch(cx, &re, &abs, meter).await {
-        return Outcome::Failed { rel, msg };
-    }
+    let file = match fetch(cx, &re, &abs, meter, true).await {
+        Ok(Some(fresh)) => fresh,
+        Ok(None) => re.file,
+        Err(msg) => return Outcome::Failed { rel, msg },
+    };
     match fs::metadata(&abs) {
         Ok(md) => Outcome::Downloaded {
             k,
             rel,
-            file: re.file,
+            file,
             size: md.len(),
             mtime: md.modified().unwrap_or(UNIX_EPOCH),
         },
@@ -2101,7 +2132,7 @@ async fn execute<R: Remote>(cx: &Ctx<'_, R>, job: Job, meter: Meter) -> Outcome 
                 &cx.pair.remote_name,
                 &re.rel,
             );
-            if let Err(msg) = fetch(cx, &re, &dst, &Meter::new()).await {
+            if let Err(msg) = fetch(cx, &re, &dst, &Meter::new(), false).await {
                 return Outcome::Failed { rel: l.rel, msg };
             }
             let name = &cx.pair.remote_name;
