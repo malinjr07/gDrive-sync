@@ -6,6 +6,7 @@ pub mod clock;
 pub mod config;
 pub mod engine;
 pub mod exclude;
+pub mod ignore_file;
 pub mod fsutil;
 pub mod names;
 pub mod ownership;

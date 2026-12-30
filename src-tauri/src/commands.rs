@@ -443,6 +443,47 @@ pub async fn add_exclude(state: State<'_, AppState>, id: String, kind: ExcludeKi
     Ok(())
 }
 
+/// A folder pair's `.gdsignore` patterns file (IGN-006).
+#[tauri::command]
+pub async fn get_ignore_file(state: State<'_, AppState>, id: String) -> CmdResult<service::IgnoreFileView> {
+    let cfg = state.cfg.lock().await;
+    service::read_ignore_file(&cfg, &id, Os::current())
+}
+
+/// Saves a folder pair's `.gdsignore` (empty removes it) and syncs right away.
+#[tauri::command]
+pub async fn save_ignore_file(
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+) -> CmdResult<service::IgnoreFileView> {
+    let view = {
+        let cfg = state.cfg.lock().await;
+        service::write_ignore_file(&cfg, &id, &text, Os::current())?
+    };
+    state.hub.sync_now();
+    Ok(view)
+}
+
+/// Opens a folder pair's `.gdsignore` in the system's text editor, creating it from
+/// the template first when the folder has none (IGN-006).
+#[tauri::command]
+pub async fn open_ignore_file(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    let view = {
+        let cfg = state.cfg.lock().await;
+        let view = service::read_ignore_file(&cfg, &id, Os::current())?;
+        if view.exists {
+            view
+        } else {
+            service::write_ignore_file(&cfg, &id, &view.template, Os::current())?
+        }
+    };
+    state.hub.sync_now();
+    app.opener()
+        .open_path(view.path, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
 /// Removes a sync exception from a pair and syncs right away, so what it held back now travels.
 #[tauri::command]
 pub async fn remove_exclude(state: State<'_, AppState>, id: String, kind: ExcludeKind, value: String) -> CmdResult<()> {

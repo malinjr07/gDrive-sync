@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::clock::{self, Clock};
 use crate::config::PairConfig;
 use crate::exclude::{ExcludeRule, Excludes};
+use crate::ignore_file::{IgnorePatterns, IGNORE_FILE, MAX_IGNORE_BYTES};
 use crate::names::{
     base_name, is_ignored, join_rel, key_of, parent_rel, valid_name, Os, LINK_SUFFIX, PART_SUFFIX,
 };
@@ -441,7 +442,25 @@ type Scan = (
 
 /// Walks the local folder without following symlinks.
 /// Returns entries by key, `.gdlink.html` files by key, and warnings.
-fn scan_local(root: &Path, recovery: &Path, os: Os, ex: &Excludes) -> io::Result<Scan> {
+/// Reads a `.gdsignore` file: at most [`MAX_IGNORE_BYTES`], `None` when it is
+/// missing or not text.
+fn read_ignore_file(path: &Path) -> Option<String> {
+    let f = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take(MAX_IGNORE_BYTES as u64).read_to_end(&mut buf).ok()?;
+    match String::from_utf8(buf) {
+        Ok(s) => Some(s),
+        // Cut in the middle of a character at the size limit: keep what is whole.
+        Err(e) => {
+            let valid = e.utf8_error().valid_up_to();
+            let mut b = e.into_bytes();
+            b.truncate(valid);
+            String::from_utf8(b).ok().filter(|s| !s.is_empty())
+        }
+    }
+}
+
+fn scan_local(root: &Path, recovery: &Path, os: Os, ex: &mut Excludes) -> io::Result<Scan> {
     let mut local = BTreeMap::new();
     let mut links = BTreeMap::new();
     let mut warns = Vec::new();
@@ -457,8 +476,21 @@ fn scan_local(root: &Path, recovery: &Path, os: Os, ex: &Excludes) -> io::Result
             }
         };
         first = false;
-        for ent in rd {
-            let Ok(ent) = ent else { continue };
+        let entries: Vec<fs::DirEntry> = rd.filter_map(Result::ok).collect();
+        // Read any `.gdsignore` in this folder before filtering its entries (IGN-001).
+        for ent in &entries {
+            if ent.file_name().to_str() == Some(IGNORE_FILE) {
+                if let Ok(ft) = ent.file_type() {
+                    if !ft.is_symlink() && ft.is_file() {
+                        if let Some(text) = read_ignore_file(&ent.path()) {
+                            ex.add_ignore(&rel, IgnorePatterns::parse(&text, os));
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        for ent in entries {
             let Ok(name) = ent.file_name().into_string() else {
                 warns.push((
                     rel.clone(),
@@ -661,8 +693,8 @@ impl<R: Remote> Syncer<R> {
         if st.last_sync_ms.is_none() {
             return true;
         }
-        let ex = Excludes::new(&pair.excludes, self.os);
-        let Ok((local, _, _)) = scan_local(&pair.local_path, &self.recovery_root, self.os, &ex) else {
+        let mut ex = Excludes::new(&pair.excludes, self.os);
+        let Ok((local, _, _)) = scan_local(&pair.local_path, &self.recovery_root, self.os, &mut ex) else {
             return true;
         };
         if local.len() != st.entries.len() {
@@ -674,6 +706,28 @@ impl<R: Remote> Syncer<R> {
                 e.is_dir != l.is_dir || (!l.is_dir && (l.size != e.local_size || l.mod_ns != e.local_mod_ns))
             }
         })
+    }
+
+    /// The patterns of the pair's `.gdsignore` on this computer (IGN-002); none
+    /// when it has no such file.
+    #[must_use]
+    pub fn local_patterns(&self, pair: &PairConfig) -> IgnorePatterns {
+        IgnorePatterns::parse(
+            &read_ignore_file(&pair.local_path.join(IGNORE_FILE)).unwrap_or_default(),
+            self.os,
+        )
+    }
+
+    /// Downloads a `.gdsignore` file by Drive id, for a first sync (or new
+    /// subfolder) on a computer that does not have it yet, so nothing it leaves
+    /// out is downloaded first (IGN-003).
+    async fn download_ignore_text(&self, pair_id: &str, file_id: &str) -> Option<String> {
+        fs::create_dir_all(&self.state_dir).ok()?;
+        let tmp = self.state_dir.join(format!("{pair_id}.gdsignore.tmp"));
+        let got = self.remote.download_to(file_id, &tmp).await;
+        let text = got.ok().and_then(|()| read_ignore_file(&tmp));
+        let _ = fs::remove_file(&tmp);
+        text
     }
 
     /// Runs one full two-way sync of a pair.
@@ -709,9 +763,14 @@ impl<R: Remote> Syncer<R> {
             _ => fs::create_dir_all(&pair.local_path)?,
         }
 
+        report(self.progress.as_ref(), Progress::of(Stage::Scanning, 0, 0));
+        // `.gdsignore` patterns (root and subfolders) join the exceptions as `scan_local`
+        // walks the tree (IGN-001). Remote-only `.gdsignore` files are read during
+        // `list_remote` before anything they exclude is downloaded (IGN-003).
+        let mut ex = Excludes::new(&pair.excludes, self.os);
+        let (local, links, warns) = scan_local(&pair.local_path, &self.recovery_root, self.os, &mut ex)?;
         // Things that were synced before and are excluded now are forgotten, never deleted:
         // both sides stop looking at them (EXC-006).
-        let ex = Excludes::new(&pair.excludes, self.os);
         if !ex.is_empty() {
             st.entries.retain(|_, e| !ex.is_excluded(&e.rel, e.is_dir));
         }
@@ -719,10 +778,10 @@ impl<R: Remote> Syncer<R> {
             s: self,
             pair,
             rules: pair.excludes.clone(),
-            ex: ex.clone(),
+            ex,
             st,
-            local: BTreeMap::new(),
-            links: BTreeMap::new(),
+            local,
+            links,
             remote: BTreeMap::new(),
             native: BTreeMap::new(),
             res: SyncResult::default(),
@@ -733,14 +792,15 @@ impl<R: Remote> Syncer<R> {
             state_path,
             jobs: Vec::new(),
         };
-        report(self.progress.as_ref(), Progress::of(Stage::Scanning, 0, 0));
-        let (local, links, warns) = scan_local(&pair.local_path, &self.recovery_root, self.os, &ex)?;
-        run.local = local;
-        run.links = links;
         for (rel, msg) in warns {
             run.warn(&rel, &msg);
         }
         run.list_remote().await?;
+        if !run.ex.is_empty() {
+            run.st
+                .entries
+                .retain(|_, e| !run.ex.is_excluded(&e.rel, e.is_dir));
+        }
         run.safety_check()?;
         run.reconcile().await;
         run.sync_links();
@@ -784,7 +844,7 @@ impl<R: Remote> Run<'_, R> {
     fn excluded_now(&mut self, rel: &str, is_dir: bool) -> bool {
         if let Some(live) = &self.s.live_excludes {
             if let Some(rules) = live(&self.pair.id, &self.rules) {
-                self.ex = Excludes::new(&rules, self.s.os);
+                self.ex = Excludes::with_ignore_set(&rules, self.ex.ignores().clone(), self.s.os);
                 self.rules = rules;
             }
         }
@@ -906,6 +966,23 @@ impl<R: Remote> Run<'_, R> {
             let mut queue = Vec::new();
             for ((id, rel), kids) in level.into_iter().zip(results) {
                 let kids = kids?;
+                if !self.ex.has_ignore_for(&rel) {
+                    let ign_key = key_of(&join_rel(&rel, IGNORE_FILE), os);
+                    if !self.st.entries.contains_key(&ign_key) {
+                        if let Some(f) = kids.iter().find(|f| {
+                            !f.trashed
+                                && f.name == IGNORE_FILE
+                                && !f.is_folder()
+                                && f.size <= MAX_IGNORE_BYTES as u64
+                        }) {
+                            if let Some(text) =
+                                self.s.download_ignore_text(&self.pair.id, &f.id).await
+                            {
+                                self.ex.add_ignore(&rel, IgnorePatterns::parse(&text, os));
+                            }
+                        }
+                    }
+                }
                 let mut chosen: BTreeMap<String, RemoteEntry> = BTreeMap::new();
                 for f in kids {
                     if f.trashed || f.is_shortcut() || is_ignored(&f.name) {

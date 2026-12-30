@@ -22,6 +22,10 @@ export const removePair = (id) => invoke("remove_pair", { id });
 export const pickExclude = (id, kind) => invoke("pick_exclude", { id, kind });
 export const addExclude = (id, kind, value) => invoke("add_exclude", { id, kind, value });
 export const removeExclude = (id, kind, value) => invoke("remove_exclude", { id, kind, value });
+// The folder's .gdsignore patterns file (IGN-006).
+export const getIgnoreFile = (id) => invoke("get_ignore_file", { id });
+export const saveIgnoreFile = (id, text) => invoke("save_ignore_file", { id, text });
+export const openIgnoreFile = (id) => invoke("open_ignore_file", { id });
 export const relocateLocal = (id, localPath) => invoke("relocate_local", { id, localPath });
 export const relocateDrive = (id, remoteId) => invoke("relocate_drive", { id, remoteId });
 export const syncNow = () => invoke("sync_now");

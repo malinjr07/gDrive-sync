@@ -125,13 +125,13 @@ impl AccountHub {
         let signed = Arc::clone(&auth);
         let cb = Arc::clone(&self.on_change);
         let runner = Arc::new(
-            Runner::with_shared(
+            Runner::with_shared_for(
                 self.data_dir.clone(),
                 drive.clone(),
                 Arc::clone(&self.cfg),
                 self.shared.clone(),
+                Some(id),
             )
-            .account(id)
             .signed_in(move || signed.signed_in())
             .on_change(move || cb()),
         );

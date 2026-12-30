@@ -342,7 +342,20 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
         cfg: Arc<tokio::sync::Mutex<Config>>,
         shared: Shared,
     ) -> Self {
-        let tree = index_file(&data_dir, None);
+        Self::with_shared_for(data_dir, remote, cfg, shared, None)
+    }
+
+    /// Like [`Runner::with_shared`], scoped to one account from the start so only
+    /// that account's saved Drive tree is loaded from disk (ACCT-010).
+    #[must_use]
+    pub fn with_shared_for(
+        data_dir: PathBuf,
+        remote: R,
+        cfg: Arc<tokio::sync::Mutex<Config>>,
+        shared: Shared,
+        account: Option<&str>,
+    ) -> Self {
+        let tree = index_file(&data_dir, account);
         Self {
             conflicts: shared.conflicts,
             index: Arc::new(Mutex::new(RemoteIndex::load(&tree))),
@@ -361,7 +374,7 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             force: AtomicBool::new(false),
             signed_in: Box::new(|| true),
             on_change: Arc::new(|| {}),
-            account: None,
+            account: account.map(str::to_string),
         }
     }
 
@@ -518,12 +531,12 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
     /// looked at (first run, a full listing is due, drift was detected, or the log
     /// could not be used).
     async fn poll_drive(&self, roots: &HashSet<&str>) -> Option<BTreeSet<String>> {
-        if let Ok(mut g) = self.last_poll.lock() {
-            *g = Some(Instant::now());
-        }
         // With no mirrored folders, do not advance the change-log position (doing so
         // would skip additions/updates for folders added right afterwards).
         if roots.is_empty() {
+            if let Ok(mut g) = self.last_poll.lock() {
+                *g = Some(Instant::now());
+            }
             if let Ok(mut g) = self.index.lock() {
                 let _ = g.ensure_roots(roots);
             }
@@ -539,6 +552,11 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             // Start from the current position *before* listing, so nothing that
             // changes while the folders are listed is missed.
             let t = self.remote.start_token().await.ok();
+            if t.is_some() {
+                if let Ok(mut g) = self.last_poll.lock() {
+                    *g = Some(Instant::now());
+                }
+            }
             tracing::info!(
                 roots = roots.len(),
                 has_token = t.is_some(),
@@ -553,6 +571,9 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
         };
         match self.remote.changes_list(&token).await {
             Ok((changes, next)) => {
+                if let Ok(mut g) = self.last_poll.lock() {
+                    *g = Some(Instant::now());
+                }
                 let mut g = self.index.lock().ok()?;
                 let added = g.ensure_roots(roots);
                 let applied = g.apply(&changes, roots);
@@ -570,8 +591,16 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
                 );
                 Some(woke)
             }
-            // Offline or Drive busy: try again at the next poll.
-            Err(e @ (RemoteError::Network(_) | RemoteError::RateLimited(_) | RemoteError::Auth(_))) => {
+            // Offline right after boot: leave `last_poll` alone so the next local tick retries promptly.
+            Err(e @ RemoteError::Network(_)) => {
+                tracing::warn!("Drive change log check failed (network; will retry promptly): {e}");
+                Some(BTreeSet::new())
+            }
+            // Drive busy or signed out: try again at the next poll interval.
+            Err(e @ (RemoteError::RateLimited(_) | RemoteError::Auth(_))) => {
+                if let Ok(mut g) = self.last_poll.lock() {
+                    *g = Some(Instant::now());
+                }
                 tracing::warn!("Drive change log check failed (will retry): {e}");
                 Some(BTreeSet::new())
             }
@@ -579,6 +608,11 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             Err(e) => {
                 tracing::warn!("Drive change log position reset; starting full listing: {e}");
                 let t = self.remote.start_token().await.ok();
+                if t.is_some() {
+                    if let Ok(mut g) = self.last_poll.lock() {
+                        *g = Some(Instant::now());
+                    }
+                }
                 if let Ok(mut g) = self.index.lock() {
                     g.clear();
                     g.token = t;
@@ -668,6 +702,16 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
             return;
         }
         self.clean_recovery_hourly(&cfg);
+
+        // On startup / manual sync, mark eligible pairs as syncing right away so the
+        // UI doesn't stay on "Up to date" while OAuth refresh and Drive's change log run.
+        if force {
+            for p in &pairs {
+                if p.enabled && p.missing.is_none() {
+                    self.set_status(&p.id, |s| s.state = "syncing".into());
+                }
+            }
+        }
 
         // Which pairs have something new on Drive: `None` means all of them.
         let mut woke: Option<BTreeSet<String>> = Some(BTreeSet::new());
@@ -923,22 +967,26 @@ impl<R: Remote + ChangeFeed + Clone + 'static> Runner<R> {
         if let Ok(mut g) = self.last_clean.lock() {
             *g = Some(Instant::now());
         }
-        let today = chrono::Local::now().date_naive();
-        if let Ok(n) = clean_recovery(&cfg.recovery_path, cfg.retention_days, today) {
-            if n > 0 {
-                self.log.push(Event {
-                    time_ms: clock::to_ms(std::time::SystemTime::now()),
-                    pair: String::new(),
-                    action: Action::Cleanup,
-                    path: cfg.recovery_path.display().to_string(),
-                    device: None,
-                    detail: Some(format!(
-                        "removed {n} recovery folder(s) older than {} days",
-                        cfg.retention_days
-                    )),
-                    conflict: None,
-                });
+        let recovery_path = cfg.recovery_path.clone();
+        let retention_days = cfg.retention_days;
+        let log = Arc::clone(&self.log);
+        tokio::task::spawn_blocking(move || {
+            let today = chrono::Local::now().date_naive();
+            if let Ok(n) = clean_recovery(&recovery_path, retention_days, today) {
+                if n > 0 {
+                    log.push(Event {
+                        time_ms: clock::to_ms(std::time::SystemTime::now()),
+                        pair: String::new(),
+                        action: Action::Cleanup,
+                        path: recovery_path.display().to_string(),
+                        device: None,
+                        detail: Some(format!(
+                            "removed {n} recovery folder(s) older than {retention_days} days"
+                        )),
+                        conflict: None,
+                    });
+                }
             }
-        }
+        });
     }
 }

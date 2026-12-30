@@ -335,3 +335,20 @@ hr { border: none; border-top: 1px solid var(--line); margin: 20px 0; }
 #ex-error:not(:empty) { margin: 8px 0 0; padding: 8px 12px; border-radius: 10px; background: #fce8e6; color: var(--bad); }
 .ex-form { display: flex; gap: 8px; align-items: center; }
 .ex-form input { flex: 1; min-width: 0; }
+
+/* .gdsignore editor in the exceptions dialog (IGN-006). */
+.ign-box { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+.ign-box h3 { margin: 0 0 4px; font-size: 15px; }
+.ign-box textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 150px;
+  margin: 6px 0 8px;
+  padding: 8px 10px;
+  font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  resize: vertical;
+  background: var(--card, #fff);
+  color: inherit;
+}

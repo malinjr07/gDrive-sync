@@ -40,6 +40,9 @@ function fakeApi(state) {
     removePair: vi.fn(async () => {}),
     addExclude: vi.fn(async () => {}),
     removeExclude: vi.fn(async () => {}),
+    getIgnoreFile: vi.fn(async () => ({ path: "/home/u/Work/.gdsignore", exists: false, text: "", patterns: 0, template: "# starter\n.DS_Store\n" })),
+    saveIgnoreFile: vi.fn(async (id, text) => ({ path: "/home/u/Work/.gdsignore", exists: !!text.trim(), text, patterns: text.split("\n").filter((l) => l.trim() && !l.startsWith("#")).length, template: "# starter\n.DS_Store\n" })),
+    openIgnoreFile: vi.fn(async () => {}),
     syncNow: vi.fn(async () => {}),
     saveSettings: vi.fn(async () => {}),
     setAutostart: vi.fn(async () => {}),
@@ -1333,5 +1336,78 @@ describe("OWN-017 / OWN-018 left-out items and Send again", () => {
     await click("[data-job='j1'] [data-action='again']");
     expect(api.runTransferAgain).toHaveBeenCalledWith("j1");
     expect(api.getOwnership.mock.calls.length).toBeGreaterThan(1);
+  });
+});
+
+describe("IGN-006 .gdsignore in the exceptions dialog", () => {
+  async function open(api) {
+    app = createApp(root, api, { pollMs: 0 });
+    await app.refresh();
+    await click('.pair [data-action="exceptions"]');
+    await flush();
+  }
+
+  it("shows the folder's patterns and how many are in use", async () => {
+    const api = fakeApi(() => baseState({ pairs: [pair()] }));
+    api.getIgnoreFile.mockResolvedValue({ path: "/w/.gdsignore", exists: true, text: "*.tmp\ncache/\n", patterns: 2, template: "" });
+    await open(api);
+    expect(api.getIgnoreFile).toHaveBeenCalledWith("p1");
+    expect($("#ign-text").value).toBe("*.tmp\ncache/\n");
+    expect($("#ign-status").textContent).toBe("2 patterns in use.");
+    expect(visible("#ign-template")).toBe(false);
+  });
+
+  it("a folder without one can start from the common-clutter template, then save", async () => {
+    const api = fakeApi(() => baseState({ pairs: [pair()] }));
+    await open(api);
+    expect($("#ign-status").textContent).toBe("This folder has no .gdsignore yet.");
+    expect(visible("#ign-template")).toBe(true);
+    await click("#ign-template");
+    expect($("#ign-text").value).toBe("# starter\n.DS_Store\n");
+    expect(api.saveIgnoreFile).not.toHaveBeenCalled(); // nothing is saved by itself
+    type("#ign-text", ".DS_Store\n*.tmp\n");
+    await click("#ign-save");
+    expect(api.saveIgnoreFile).toHaveBeenCalledWith("p1", ".DS_Store\n*.tmp\n");
+    expect($("#ign-status").textContent).toBe("Saved. 2 patterns in use.");
+    expect(visible("#ign-template")).toBe(false);
+  });
+
+  it("shows what went wrong when saving fails", async () => {
+    const api = fakeApi(() => baseState({ pairs: [pair()] }));
+    api.saveIgnoreFile.mockRejectedValueOnce(new Error("Keep .gdsignore under 64 KB."));
+    await open(api);
+    type("#ign-text", "x");
+    await click("#ign-save");
+    expect($("#ign-error").textContent).toBe("Keep .gdsignore under 64 KB.");
+  });
+
+  it("asks before closing with unsaved changes", async () => {
+    const api = fakeApi(() => baseState({ pairs: [pair()] }));
+    await open(api);
+    type("#ign-text", "*.bak\n");
+    api.confirm.mockReturnValueOnce(true);
+    await click("#ex-close");
+    expect(api.saveIgnoreFile).toHaveBeenCalledWith("p1", "*.bak\n");
+    expect(visible("#ex-dialog")).toBe(false);
+
+    await click('.pair [data-action="exceptions"]');
+    await flush();
+    type("#ign-text", "*.old\n");
+    api.confirm.mockReturnValueOnce(false);
+    await click("#ex-close");
+    expect(api.saveIgnoreFile).toHaveBeenCalledTimes(1); // not saved when declined
+    expect(visible("#ex-dialog")).toBe(false);
+  });
+
+  it("opens the file in the system's text editor, saving edits first", async () => {
+    const api = fakeApi(() => baseState({ pairs: [pair()] }));
+    await open(api);
+    await click("#ign-open");
+    expect(api.saveIgnoreFile).not.toHaveBeenCalled(); // nothing typed: Rust creates it from the template
+    expect(api.openIgnoreFile).toHaveBeenCalledWith("p1");
+    type("#ign-text", "*.log\n");
+    await click("#ign-open");
+    expect(api.saveIgnoreFile).toHaveBeenCalledWith("p1", "*.log\n");
+    expect(api.openIgnoreFile).toHaveBeenCalledTimes(2);
   });
 });
